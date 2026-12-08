@@ -40,6 +40,10 @@ CHARACTER_RULE = {
 class _FakeKeyAuth:
     api_key = "sk-test"
     user_id = "user-1"
+    # Budget fields are optional on the real auth object; the pre-flight guard is
+    # only active for deployments that declare `passthrough.preauthorize`.
+    spend: Optional[float] = None
+    max_budget: Optional[float] = None
 
 
 class _RecordingSpendRecorder:
@@ -101,7 +105,9 @@ def _deployment(
     }
 
 
-def _build_app(deployment: Optional[Dict[str, Any]], upstream_handler) -> tuple:
+def _build_app(
+    deployment: Optional[Dict[str, Any]], upstream_handler, key_auth: Any = None
+) -> tuple:
     recorder = _RecordingSpendRecorder()
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream_handler))
     merged = (deployment or {}).get("merged_model_info") or {}
@@ -114,7 +120,7 @@ def _build_app(deployment: Optional[Dict[str, Any]], upstream_handler) -> tuple:
     # Mirror the production error contract for ProxyException.
     app.add_exception_handler(ProxyException, openai_exception_handler)
     app.include_router(feelfish_router)
-    app.dependency_overrides[user_api_key_auth] = lambda: _FakeKeyAuth()
+    app.dependency_overrides[user_api_key_auth] = lambda: key_auth or _FakeKeyAuth()
     app.dependency_overrides[get_feelfish_deps] = lambda: deps
     return TestClient(app, raise_server_exceptions=False), recorder, http_client
 
@@ -498,5 +504,87 @@ def test_bearer_and_query_auth_styles():
     try:
         client.post("/feelfish/doubao-tts", json={})
         assert "access_token=upstream-secret" in str(captured[1].url)
+    finally:
+        client.close()
+
+
+# --------------------------------------------------------------------------- #
+# pre-flight credit guard
+# --------------------------------------------------------------------------- #
+
+
+def _preauthorized_deployment(**overrides: Any) -> Dict[str, Any]:
+    preauthorize: Dict[str, Any] = {
+        "max_cost": 2.4,
+        "rules": [{"path": "duration", "unit": "second", "unit_price": 0.1}],
+    }
+    preauthorize.update(overrides)
+    return _deployment(passthrough={"preauthorize": preauthorize})
+
+
+def test_preauthorize_rejects_insufficient_credits_without_calling_upstream():
+    def upstream(request: httpx.Request) -> httpx.Response:  # pragma: no cover
+        raise AssertionError("upstream must not be called")
+
+    auth = _FakeKeyAuth()
+    auth.spend = 0.19
+    auth.max_budget = 0.2
+
+    client, recorder, _http = _build_app(
+        _preauthorized_deployment(), upstream, key_auth=auth
+    )
+    try:
+        response = client.post("/feelfish/doubao-tts", json={"duration": 5})
+        assert response.status_code == 402
+        error = response.json()["error"]
+        assert error["type"] == "insufficient_credits"
+        assert "requires" in error["message"]
+        # Nothing was charged and nothing reached the paid upstream.
+        assert recorder.records == []
+    finally:
+        client.close()
+
+
+def test_preauthorize_allows_affordable_request():
+    captured: List[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"usage": {"text_words": 1}})
+
+    auth = _FakeKeyAuth()
+    auth.spend = 0.0
+    auth.max_budget = 1.0
+
+    client, _recorder, _http = _build_app(
+        _preauthorized_deployment(), upstream, key_auth=auth
+    )
+    try:
+        response = client.post("/feelfish/doubao-tts", json={"duration": 5})
+        assert response.status_code == 200
+        assert len(captured) == 1
+    finally:
+        client.close()
+
+
+def test_preauthorize_never_blocks_task_polling():
+    captured: List[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"usage": {"text_words": 1}})
+
+    auth = _FakeKeyAuth()
+    auth.spend = 99.0
+    auth.max_budget = 1.0
+
+    client, _recorder, _http = _build_app(
+        _preauthorized_deployment(), upstream, key_auth=auth
+    )
+    try:
+        # A GET poll reports an already-generated (and already paid) task.
+        response = client.get("/feelfish/doubao-tts/tasks/task-1")
+        assert response.status_code == 200
+        assert len(captured) == 1
     finally:
         client.close()

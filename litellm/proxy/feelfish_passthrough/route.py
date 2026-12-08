@@ -47,6 +47,7 @@ from .config import (
     resolve_field_pricing,
     resolve_passthrough_config,
 )
+from .preauthorize import evaluate_preauthorize
 from .spend import (
     FEELFISH_PROVIDER,
     PASS_THROUGH_CALL_TYPE,
@@ -174,6 +175,17 @@ async def handle_feelfish_request(
         )
     except ValueError as exc:
         raise _invalid_request(str(exc), param="path") from exc
+
+    # Credit floor: refuse a billable request the key cannot afford *before* the
+    # upstream (which charges us for real) is called. Runs before the pre-call
+    # hooks so a rejected request never takes a rate-limit/concurrency slot.
+    _assert_preauthorized(
+        passthrough_config=passthrough_config,
+        request=request,
+        body=body,
+        user_api_key_dict=user_api_key_dict,
+        model_name=model_name,
+    )
 
     # Rate limits (RPM/TPM/concurrency) and other pre-call rejection hooks live in
     # the proxy hook pipeline, not in virtual-key auth: without this call,
@@ -1048,6 +1060,70 @@ def _is_textual(response: httpx.Response) -> bool:
 def _content_type_matches(response: httpx.Response, candidates: Sequence[str]) -> bool:
     content_type = (response.headers.get("content-type") or "").lower()
     return any(candidate in content_type for candidate in candidates)
+
+
+def _origin_value(user_api_key_dict: Any, name: str) -> Optional[float]:
+    """Read a numeric field from the auth object without trusting its type."""
+    value = getattr(user_api_key_dict, name, None)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _assert_preauthorized(
+    *,
+    passthrough_config: PassthroughConfig,
+    request: Request,
+    body: IncomingBody,
+    user_api_key_dict: Any,
+    model_name: str,
+) -> None:
+    """
+    Reject a request whose estimated cost exceeds the key's remaining budget.
+
+    Only deployments that declare ``passthrough.preauthorize`` are checked, and
+    only the configured billable methods (``POST`` by default) — polling a task
+    must never be blocked, because the task has already been generated (and paid
+    for) upstream by then.
+    """
+    config = passthrough_config.preauthorize
+    if config is None:
+        return
+
+    decision = evaluate_preauthorize(
+        config.to_preauthorize_config(),
+        method=request.method,
+        request_body=body.json_body,
+        spend=_origin_value(user_api_key_dict, "spend"),
+        max_budget=_origin_value(user_api_key_dict, "max_budget"),
+    )
+    if decision.allowed:
+        verbose_proxy_logger.debug(
+            "feelfish: preauthorize allowed model=%s cost=%.6f remaining=%s source=%s",
+            model_name,
+            decision.required_cost,
+            decision.remaining,
+            decision.source,
+        )
+        return
+
+    verbose_proxy_logger.warning(
+        "feelfish: preauthorize rejected model=%s required=%.6f remaining=%.6f source=%s",
+        model_name,
+        decision.required_cost,
+        decision.remaining or 0.0,
+        decision.source,
+    )
+    raise ProxyException(
+        message=(
+            "Insufficient credits for this request: "
+            f"requires {decision.required_cost:.4f} USD, "
+            f"remaining {decision.remaining:.4f} USD."
+        ),
+        type="insufficient_credits",
+        param=None,
+        code=402,
+    )
 
 
 def _invalid_request(message: str, param: Optional[str]) -> ProxyException:

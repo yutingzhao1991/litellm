@@ -16,11 +16,21 @@ shallow merge, which would silently mix rule lists).
 """
 
 import math
+import re
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
 import litellm
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from .preauthorize import PreauthorizeConfig, PreauthorizeRule
 
 RESPONSE_FIELD_PRICING_KEY = "response_field_pricing"
 
@@ -139,6 +149,125 @@ class BillingConfig(BaseModel):
         return value
 
 
+class PreauthorizeRuleConfig(BaseModel):
+    """
+    One ``request field x unit_price`` term of the pre-flight estimate.
+
+    Mirrors :class:`preauthorize.PreauthorizeRule`, but with validation so a
+    broken deployment config is rejected at resolution time instead of silently
+    discounting every request to 0.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    unit_price: float
+    scale: float = 1.0
+    unit: Optional[str] = None
+    required: bool = True
+    when_path: Optional[str] = None
+    when_values: List[str] = Field(default_factory=list)
+    when_regex: Optional[str] = None
+
+    @field_validator("path", "when_path")
+    @classmethod
+    def _non_empty_string(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return value
+        if not value.strip():
+            raise ValueError("path must be a non-empty string")
+        return value.strip()
+
+    @field_validator("unit_price", "scale")
+    @classmethod
+    def _non_negative(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("must be a finite number")
+        if value < 0:
+            raise ValueError("must be >= 0")
+        return value
+
+    @field_validator("when_regex")
+    @classmethod
+    def _valid_regex(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return value
+        try:
+            re.compile(value)
+        except re.error as exc:
+            raise ValueError(f"when_regex is not a valid regular expression: {exc}") from exc
+        return value
+
+    @model_validator(mode="after")
+    def _conditional_rule_needs_a_predicate(self) -> "PreauthorizeRuleConfig":
+        # A conditional rule without a predicate would be silently dropped
+        # (contributing 0 to every estimate) — reject it at config time instead.
+        if self.when_path and not self.when_values and not self.when_regex:
+            raise ValueError("a rule with when_path needs when_values or when_regex")
+        return self
+
+
+class PreauthorizeConfigModel(BaseModel):
+    """
+    ``passthrough.preauthorize``: refuse a request whose estimated cost the key
+    cannot afford.
+
+    ``max_cost`` is the declared worst-case price of one request for the model
+    (the spec ceiling). It doubles as the fallback estimate whenever a required
+    request field cannot be resolved — that direction is deliberate: an unknown
+    request must be treated as the most expensive one, never as free.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_cost: float
+    rules: List[PreauthorizeRuleConfig] = Field(default_factory=list)
+    overdraft_allowance: float = 0.0
+    methods: List[str] = Field(default_factory=lambda: ["POST"])
+
+    @field_validator("max_cost")
+    @classmethod
+    def _positive_max_cost(cls, value: float) -> float:
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("max_cost must be a finite number > 0")
+        return value
+
+    @field_validator("overdraft_allowance")
+    @classmethod
+    def _non_negative_allowance(cls, value: float) -> float:
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("overdraft_allowance must be a finite number >= 0")
+        return value
+
+    @field_validator("methods")
+    @classmethod
+    def _methods(cls, value: List[str]) -> List[str]:
+        methods = [(item or "").strip().upper() for item in value]
+        if not methods or any(not item for item in methods):
+            raise ValueError("methods must contain at least one HTTP method")
+        return methods
+
+    def to_preauthorize_config(self) -> PreauthorizeConfig:
+        return PreauthorizeConfig(
+            max_cost=self.max_cost,
+            overdraft_allowance=self.overdraft_allowance,
+            methods=tuple(self.methods),
+            rules=tuple(
+                PreauthorizeRule(
+                    path=rule.path,
+                    unit_price=rule.unit_price,
+                    scale=rule.scale,
+                    unit=rule.unit or "",
+                    required=rule.required,
+                    when_path=rule.when_path,
+                    when_values=tuple(rule.when_values),
+                    when_regex=rule.when_regex,
+                )
+                for rule in self.rules
+            ),
+        )
+
+
 class PassthroughConfig(BaseModel):
     """How the incoming request is forwarded to the upstream."""
 
@@ -147,6 +276,9 @@ class PassthroughConfig(BaseModel):
     strip_body_fields: List[str] = Field(default_factory=list)
     forward_headers: List[str] = Field(default_factory=list)
     timeout: Optional[float] = None
+    # Optional balance floor check for expensive (non-token-priced) deployments.
+    # Absent = current behaviour (no pre-flight check).
+    preauthorize: Optional[PreauthorizeConfigModel] = None
 
 
 class UpstreamAuth(BaseModel):
