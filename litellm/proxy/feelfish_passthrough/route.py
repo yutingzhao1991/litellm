@@ -1114,11 +1114,13 @@ def _assert_preauthorized(
         decision.remaining or 0.0,
         decision.source,
     )
+    # The message is shown to end users (it lands in failure details), and the
+    # product never exposes USD — only credits. Amounts stay in the warning log;
+    # the client renders its own localized copy for this type.
     raise ProxyException(
         message=(
-            "Insufficient credits for this request: "
-            f"requires {decision.required_cost:.4f} USD, "
-            f"remaining {decision.remaining:.4f} USD."
+            "Insufficient credits for this request: the estimated cost exceeds "
+            "the remaining balance."
         ),
         type="insufficient_credits",
         param=None,

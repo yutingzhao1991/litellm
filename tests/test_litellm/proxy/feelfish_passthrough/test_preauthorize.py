@@ -75,6 +75,59 @@ def test_regex_tier_matches_wildcard_sizes():
     assert cost == pytest.approx(0.3)
 
 
+def test_unmatched_tier_can_fail_closed_to_max_cost():
+    # The tier list is exhaustive (720p/1080p): a value we did not enumerate
+    # (portrait size, a new tier) must not be priced at the cheaper tier.
+    config = _config(
+        unmatched_tier="max_cost",
+        rules=[
+            {
+                "path": "duration",
+                "unit_price": 0.1,
+                "required": True,
+                "when_path": "resolution",
+                "when_values": ["720p"],
+            },
+            {
+                "path": "duration",
+                "unit_price": 0.15,
+                "required": True,
+                "when_path": "resolution",
+                "when_values": ["1080p"],
+            },
+        ],
+    )
+    cost, source, _rules = estimate_request_cost(
+        config, {"duration": 2, "resolution": "1080p"}
+    )
+    assert source == "rules"
+    assert cost == pytest.approx(0.3)
+    unknown, unknown_source, _unused = estimate_request_cost(
+        config, {"duration": 2, "resolution": "1080p-portrait"}
+    )
+    assert unknown_source == "max_cost"
+    assert unknown == pytest.approx(2.4)
+
+
+def test_unmatched_tier_defaults_to_base_tier():
+    config = _config(
+        rules=[
+            {"path": "duration", "unit_price": 0.1, "required": True},
+            {
+                "path": "duration",
+                "unit_price": 0.05,
+                "when_path": "resolution",
+                "when_values": ["1080p"],
+            },
+        ]
+    )
+    cost, source, _rules = estimate_request_cost(
+        config, {"duration": 2, "resolution": "1080p-portrait"}
+    )
+    assert source == "rules"
+    assert cost == pytest.approx(0.2)
+
+
 def test_missing_tier_field_keeps_base_rule_only():
     config = _config(
         rules=[
@@ -199,6 +252,7 @@ def test_non_billable_rule_with_no_rules_uses_max_cost():
             "rules": [{"path": "duration", "unit_price": 1, "when_regex": "([" }],
         },
         {"max_cost": 1, "unknown_field": True},
+        {"max_cost": 1, "unmatched_tier": "whatever"},
     ],
 )
 def test_invalid_config_is_rejected(payload):

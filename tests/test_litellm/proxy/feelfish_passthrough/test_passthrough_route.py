@@ -538,7 +538,9 @@ def test_preauthorize_rejects_insufficient_credits_without_calling_upstream():
         assert response.status_code == 402
         error = response.json()["error"]
         assert error["type"] == "insufficient_credits"
-        assert "requires" in error["message"]
+        # No USD amounts in a user-facing message (the client renders credits).
+        assert "USD" not in error["message"]
+        assert "Insufficient credits" in error["message"]
         # Nothing was charged and nothing reached the paid upstream.
         assert recorder.records == []
     finally:

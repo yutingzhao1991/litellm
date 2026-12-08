@@ -18,7 +18,7 @@ shallow merge, which would silently mix rule lists).
 import math
 import re
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 import litellm
 from pydantic import (
@@ -224,6 +224,7 @@ class PreauthorizeConfigModel(BaseModel):
     rules: List[PreauthorizeRuleConfig] = Field(default_factory=list)
     overdraft_allowance: float = 0.0
     methods: List[str] = Field(default_factory=lambda: ["POST"])
+    unmatched_tier: Literal["base", "max_cost"] = "base"
 
     @field_validator("max_cost")
     @classmethod
@@ -252,6 +253,7 @@ class PreauthorizeConfigModel(BaseModel):
             max_cost=self.max_cost,
             overdraft_allowance=self.overdraft_allowance,
             methods=tuple(self.methods),
+            unmatched_tier=self.unmatched_tier,
             rules=tuple(
                 PreauthorizeRule(
                     path=rule.path,

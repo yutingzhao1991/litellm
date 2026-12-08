@@ -14,8 +14,11 @@ money the platform has already paid upstream.
 The files this guard protects are **asynchronous**: the submit response carries
 only a task id, and the billable response arrives minutes later on a poll. So a
 "check before forwarding" alone is enough only if no second billable request can
-be submitted while the first one is still in flight — the client serializes those
-(see the desktop Host media service), and this guard enforces the balance floor.
+be submitted while the first one is still in flight. Clients are expected to
+serialize those submits (billable media runs), and this guard enforces the
+balance floor; without serialization the guarantee degrades to "at most one
+extra request per concurrent submit", and spend itself settles in batches
+(~1 minute), so a burst can still overshoot by a bounded amount.
 
 Estimation is deliberately **request-parameter driven** (duration, resolution,
 ...) so a user who asks for a cheaper/smaller video is not blocked by the
@@ -74,6 +77,15 @@ class PreauthorizeConfig:
     # Only these HTTP methods are billable submits. Polls are usually GET and
     # must never be blocked (they are how the already-paid task reports itself).
     methods: Tuple[str, ...] = ("POST",)
+    # What to do when a conditional (tier) field is present but matches none of
+    # the declared tiers:
+    # - ``base`` (default): assume the base (unconditional) rules are right —
+    #   matches upstream behaviour when a field is absent;
+    # - ``max_cost``: treat it as unresolved and use the worst case. Set this
+    #   when the tier list is meant to be exhaustive (e.g. 720p / 1080p), so a
+    #   value we did not enumerate (portrait size, a new tier) cannot be priced
+    #   at the cheaper tier.
+    unmatched_tier: str = "base"
 
 
 @dataclass(frozen=True)
@@ -143,32 +155,37 @@ def _as_finite_number(value: Any) -> Optional[float]:
     return number
 
 
-def _matches_when(rule: PreauthorizeRule, request_body: Any) -> bool:
-    """Conditional rule: ``True`` when the tier predicate matches (or has none)."""
+# ``"absent"`` = the conditional field is missing / the rule has no condition.
+WhenStatus = str
+
+
+def _evaluate_when(rule: PreauthorizeRule, request_body: Any) -> WhenStatus:
+    """
+    Conditional rule status: ``"none"`` (unconditional), ``"matched"``,
+    ``"unmatched"`` (field resolved but this tier did not match) or
+    ``"absent"`` (field missing).
+    """
     if not rule.when_path:
-        return True
+        return "none"
     raw = lookup(request_body, rule.when_path)
     if raw is None:
-        # Cannot determine the tier: skip the conditional term. The base rule
-        # (unconditional) still contributes; upstream defaults to the base tier
-        # when the field is absent, so this is not an under-estimate.
-        return False
+        return "absent"
     values = raw if isinstance(raw, list) else [raw]
     for value in values:
         text = str(value).strip()
         if rule.when_values and text.lower() in {
             candidate.strip().lower() for candidate in rule.when_values
         }:
-            return True
+            return "matched"
         if rule.when_regex:
             try:
                 if re.fullmatch(rule.when_regex, text) is not None:
-                    return True
+                    return "matched"
             except re.error:
                 # A bad regex is a config error; fail closed for this rule so it
                 # does not silently discount the estimate.
-                return False
-    return False
+                return "unmatched"
+    return "unmatched"
 
 
 def estimate_request_cost(
@@ -184,9 +201,20 @@ def estimate_request_cost(
     total = 0.0
     resolved_any = False
     unresolved_required = False
+    # Per conditional path: did the field resolve, and did any rule match it?
+    resolved_paths: Dict[str, bool] = {}
+    matched_paths: Dict[str, bool] = {}
 
     for rule in config.rules:
-        if not _matches_when(rule, request_body):
+        if rule.when_path:
+            status = _evaluate_when(rule, request_body)
+            if status != "absent":
+                resolved_paths[rule.when_path] = True
+            if status == "matched":
+                matched_paths[rule.when_path] = True
+        else:
+            status = "none"
+        if status != "matched" and status != "none":
             results.append(
                 PreauthorizeRuleResult(
                     rule=rule, value=None, matched=False, skipped=True, cost=0.0
@@ -212,6 +240,14 @@ def estimate_request_cost(
                 rule=rule, value=value, matched=True, skipped=False, cost=cost
             )
         )
+
+    if config.unmatched_tier == "max_cost":
+        # A tier field was present but matched none of the declared tiers: we
+        # cannot prove which tier the upstream will bill, so assume the worst.
+        for path in resolved_paths:
+            if not matched_paths.get(path):
+                unresolved_required = True
+                break
 
     if unresolved_required or not resolved_any or total <= 0:
         return config.max_cost, "max_cost", tuple(results)
