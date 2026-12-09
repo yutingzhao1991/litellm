@@ -1198,6 +1198,10 @@ async def _resolve_hold_store(deps: FeelfishDeps) -> Optional[Any]:
         except Exception:
             prisma_client = None
         if prisma_client is None:
+            verbose_proxy_logger.warning(
+                "feelfish: credit hold unavailable: proxy has no prisma client "
+                "(deployments with require_hold will reject with 503)"
+            )
             return None
         _HOLD_STORE = DbHoldStore(prisma_client)
         return _HOLD_STORE
@@ -1220,6 +1224,14 @@ async def _reserve_credit_hold(
     token = getattr(user_api_key_dict, "token", None)
     if not isinstance(token, str) or not token.strip():
         # Master key / non-DB caller: there is no key budget to reserve against.
+        # Log it: a *regular* request with no virtual key is the single most
+        # confusing failure mode ("I have credits but it says insufficient"),
+        # and without this line it looks identical to a genuine budget shortfall.
+        verbose_proxy_logger.warning(
+            "feelfish: credit hold skipped model=%s: request has no virtual key "
+            "token (master key or anonymous caller) — per-key budget is NOT checked",
+            model_name,
+        )
         return HoldDecision(
             allowed=True,
             hold_id=None,
