@@ -374,3 +374,13 @@ def test_extract_task_id_reads_strings_and_numbers():
     assert extract_task_id({}, "output.task_id") is None
     assert extract_task_id({"id": "   "}, "id") is None
     assert extract_task_id({"id": {"nested": 1}}, "id") is None
+
+
+@pytest.mark.asyncio
+async def test_unknown_account_is_never_treated_as_unlimited():
+    store = InMemoryHoldStore()
+    decision = await store.reserve(
+        token="never-seeded", model="video", amount_usd=1.0, config=HOLD
+    )
+    assert decision.allowed is False
+    assert decision.reason == "store_unavailable"

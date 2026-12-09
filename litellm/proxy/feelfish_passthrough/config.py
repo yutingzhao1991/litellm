@@ -224,6 +224,7 @@ class PreauthorizeHoldConfig(BaseModel):
     poll_task_id_regex: str = r"/tasks/(?P<task_id>[^/?#]+)"
     failure_status_path: Optional[str] = None
     failure_status_values: List[str] = Field(default_factory=list)
+    terminal_http_statuses: List[int] = Field(default_factory=lambda: [404, 410])
     # Refuse the request when the reservation cannot be persisted: silently
     # skipping the hold would reopen the exact hole it exists to close.
     require_hold: bool = True
@@ -240,6 +241,14 @@ class PreauthorizeHoldConfig(BaseModel):
     def _non_negative_grace(cls, value: int) -> int:
         if value < 0:
             raise ValueError("settle_grace_seconds must be >= 0")
+        return value
+
+    @field_validator("terminal_http_statuses")
+    @classmethod
+    def _http_statuses(cls, value: List[int]) -> List[int]:
+        for status in value:
+            if status < 100 or status > 599:
+                raise ValueError("terminal_http_statuses must be valid HTTP statuses")
         return value
 
     @field_validator("submit_task_id_path")
@@ -276,6 +285,7 @@ class PreauthorizeHoldConfig(BaseModel):
             poll_task_id_regex=self.poll_task_id_regex,
             failure_status_path=self.failure_status_path,
             failure_status_values=tuple(self.failure_status_values),
+            terminal_http_statuses=tuple(self.terminal_http_statuses),
             require_hold=self.require_hold,
         )
 

@@ -63,6 +63,10 @@ class HoldConfig:
     # immediately instead of waiting for the TTL.
     failure_status_path: Optional[str] = None
     failure_status_values: Tuple[str, ...] = ()
+    # Terminal HTTP statuses of a poll that mean "this task will never report
+    # again" (e.g. 404 after the upstream expired the task). They release the
+    # hold immediately instead of waiting for the TTL.
+    terminal_http_statuses: Tuple[int, ...] = (404, 410)
     # When holds cannot be persisted (DB down / table missing), refuse the
     # request instead of pretending it is protected.
     require_hold: bool = True
@@ -149,8 +153,26 @@ class InMemoryHoldStore:
         overdraft_allowance: float = 0.0,
     ) -> HoldDecision:
         async with self._lock:
-            max_budget, spend = self._balances.get(token, (None, 0.0))
+            if token not in self._balances:
+                # Unknown account: never treat it as "unlimited". The production
+                # path is the DB store; this store only exists for tests and for
+                # a single-process deployment that seeded its accounts.
+                return HoldDecision(
+                    allowed=False,
+                    hold_id=None,
+                    required_cost=amount_usd,
+                    remaining=None,
+                    reason="store_unavailable",
+                )
+            max_budget, spend = self._balances[token]
             if max_budget is None:
+                # FeelFish credits always live on the key's max_budget. A hold
+                # enabled for an unlimited key protects nothing: say so loudly.
+                _logger.warning(
+                    "feelfish: hold configured but key has no max_budget (model=%s); "
+                    "concurrency is NOT protected for this key",
+                    model,
+                )
                 return HoldDecision(
                     allowed=True,
                     hold_id=None,
@@ -237,20 +259,28 @@ class DbHoldStore:
             # unique constraint is inline on purpose — Postgres treats NULLs as
             # distinct, so a hold without a task id does not collide, and there
             # is no second DDL statement to race on.
-            await db.execute_raw(
-                f'CREATE TABLE IF NOT EXISTS "{HOLD_TABLE}" ('
-                '"id" TEXT PRIMARY KEY, '
-                '"token" TEXT NOT NULL, '
-                '"model" TEXT NOT NULL, '
-                '"task_id" TEXT, '
-                '"amount_usd" DOUBLE PRECISION NOT NULL, '
-                '"status" TEXT NOT NULL, '
-                '"created_at" TIMESTAMPTZ NOT NULL DEFAULT now(), '
-                '"expires_at" TIMESTAMPTZ NOT NULL, '
-                '"released_at" TIMESTAMPTZ, '
-                'UNIQUE ("token", "task_id")'
-                ")"
-            )
+            try:
+                await db.execute_raw(
+                    f'CREATE TABLE IF NOT EXISTS "{HOLD_TABLE}" ('
+                    '"id" TEXT PRIMARY KEY, '
+                    '"token" TEXT NOT NULL, '
+                    '"model" TEXT NOT NULL, '
+                    '"task_id" TEXT, '
+                    '"amount_usd" DOUBLE PRECISION NOT NULL, '
+                    '"status" TEXT NOT NULL, '
+                    '"created_at" TIMESTAMPTZ NOT NULL DEFAULT now(), '
+                    '"expires_at" TIMESTAMPTZ NOT NULL, '
+                    '"released_at" TIMESTAMPTZ, '
+                    'UNIQUE ("token", "task_id")'
+                    ")"
+                )
+            except Exception as exc:
+                # `CREATE TABLE IF NOT EXISTS` is not concurrency-safe in
+                # Postgres (two workers can race on the type/catalog unique
+                # index). If the table is there now, the race was harmless.
+                if not await self._table_exists():
+                    raise
+                _logger.debug("feelfish: hold table created by another worker: %s", exc)
             try:
                 await db.execute_raw(
                     f'CREATE INDEX IF NOT EXISTS "idx_feelfish_hold_token" '
@@ -259,6 +289,15 @@ class DbHoldStore:
             except Exception as exc:  # concurrent create: harmless, the index exists
                 _logger.debug("feelfish: hold index creation skipped: %s", exc)
             self._schema_ready = True
+
+    async def _table_exists(self) -> bool:
+        try:
+            rows = await self._prisma.db.query_raw(
+                "SELECT to_regclass($1) AS \"name\"", f'"{HOLD_TABLE}"'
+            )
+        except Exception:
+            return False
+        return bool(rows and rows[0].get("name"))
 
     async def _purge_expired(self) -> None:
         """Best-effort cleanup: old rows are never read again, so just drop them."""
@@ -300,6 +339,13 @@ class DbHoldStore:
             max_budget = _optional_float(row.get("max_budget"))
             spend = _optional_float(row.get("spend")) or 0.0
             if max_budget is None:
+                # FeelFish credits always live on the key's max_budget. A hold
+                # enabled for an unlimited key protects nothing: say so loudly.
+                _logger.warning(
+                    "feelfish: hold configured but key has no max_budget (model=%s); "
+                    "concurrency is NOT protected for this key",
+                    model,
+                )
                 return HoldDecision(
                     allowed=True,
                     hold_id=None,

@@ -665,3 +665,28 @@ def test_unavailable_hold_store_fails_closed():
         assert response.json()["error"]["type"] == "precharge_unavailable"
     finally:
         client.close()
+
+
+def test_terminal_poll_status_releases_the_hold():
+    from litellm.proxy.feelfish_passthrough.precharge import InMemoryHoldStore
+
+    store = InMemoryHoldStore()
+    store.seed_balance("sk-test", max_budget=1.0, spend=0.0)
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "cgt-gone"})
+        return httpx.Response(404, json={"error": {"message": "task not found"}})
+
+    client, _recorder, _http = _build_app(
+        _hold_deployment(), upstream, hold_store=store
+    )
+    try:
+        assert client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 200
+        assert client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 402
+        # The upstream says the task is gone: it will never report, so the hold
+        # must not sit until the TTL.
+        assert client.get("/feelfish/doubao-tts/tasks/cgt-gone").status_code == 404
+        assert client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 200
+    finally:
+        client.close()

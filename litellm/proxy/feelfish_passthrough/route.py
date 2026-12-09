@@ -57,7 +57,6 @@ from .precharge import (
     DbHoldStore,
     HoldConfig,
     HoldDecision,
-    InMemoryHoldStore,
     extract_task_id,
 )
 from .spend import (
@@ -206,8 +205,22 @@ async def handle_feelfish_request(
     if preauthorize_model is not None:
         core_preauthorize = preauthorize_model.to_preauthorize_config()
         if hold_config is not None:
-            if _is_billable_method(request.method, core_preauthorize):
-                hold_store = await _resolve_hold_store(deps)
+            # Resolved for every method: the poll is where a hold gets settled,
+            # so it needs the same store as the submit.
+            hold_store = await _resolve_hold_store(deps)
+            if hold_store is None and hold_config.require_hold:
+                raise ProxyException(
+                    message="Credit reservation is temporarily unavailable. Please retry.",
+                    type="precharge_unavailable",
+                    param=None,
+                    code=503,
+                )
+            # A poll can be POST too (some upstreams require it): a request whose
+            # URL carries a task id is never a billable submit.
+            is_poll = _poll_task_id(request, hold_config) is not None
+            if hold_store is not None and not is_poll and _is_billable_method(
+                request.method, core_preauthorize
+            ):
                 hold_decision = await _reserve_credit_hold(
                     core=core_preauthorize,
                     hold_config=hold_config,
@@ -265,8 +278,12 @@ async def handle_feelfish_request(
             deps.http_client, upstream_request, timeout=passthrough_config.timeout
         )
     except Exception as exc:
-        # The submit never reached a billable result: give the money back.
-        await _release_hold(hold_store, hold_decision)
+        # Only release when the request provably never reached the upstream.
+        # Read/protocol errors and timeouts may happen *after* it accepted the
+        # task, in which case the charge will land later — releasing here would
+        # hand the same credits out twice.
+        if _definitely_not_forwarded(exc):
+            await _release_hold(hold_store, hold_decision)
         await record_feelfish_failure(
             model=model_name,
             request=request,
@@ -408,7 +425,7 @@ async def _buffered_response(
         user_api_key_dict=user_api_key_dict,
         payload=response_payload,
         cost=billing.cost if billing is not None else None,
-        upstream_failed=is_error,
+        upstream_status=upstream_response.status_code,
     )
     await _close_upstream_response(upstream_response)
 
@@ -1156,13 +1173,14 @@ _HOLD_STORE: Optional[Any] = None
 _HOLD_STORE_LOCK = asyncio.Lock()
 
 
-async def _resolve_hold_store(deps: FeelfishDeps) -> Any:
+async def _resolve_hold_store(deps: FeelfishDeps) -> Optional[Any]:
     """
     The hold backend: injected (tests) or the production DB store.
 
-    Without a Prisma client the proxy is not DB-backed at all (single process),
-    so a process-local ledger is equivalent; with one, holds must live in the DB
-    or two workers would each keep their own.
+    There is deliberately **no** in-memory fallback here: with several workers a
+    process-local ledger would be a different ledger per worker, i.e. no
+    protection at all — while looking like protection. No store means the caller
+    decides (``require_hold`` → 503, otherwise the floor check).
     """
     if deps.hold_store is not None:
         return deps.hold_store
@@ -1180,12 +1198,8 @@ async def _resolve_hold_store(deps: FeelfishDeps) -> Any:
         except Exception:
             prisma_client = None
         if prisma_client is None:
-            verbose_proxy_logger.warning(
-                "feelfish: no prisma client - credit holds are process-local (single worker only)"
-            )
-            _HOLD_STORE = InMemoryHoldStore()
-        else:
-            _HOLD_STORE = DbHoldStore(prisma_client)
+            return None
+        _HOLD_STORE = DbHoldStore(prisma_client)
         return _HOLD_STORE
 
 
@@ -1197,7 +1211,7 @@ async def _reserve_credit_hold(
     *,
     core: PreauthorizeConfig,
     hold_config: HoldConfig,
-    store: Any,
+    store: Optional[Any],
     body: IncomingBody,
     user_api_key_dict: Any,
     model_name: str,
@@ -1212,6 +1226,14 @@ async def _reserve_credit_hold(
             required_cost=estimate,
             remaining=None,
             reason="no_key",
+        )
+    if store is None:
+        return HoldDecision(
+            allowed=False,
+            hold_id=None,
+            required_cost=estimate,
+            remaining=None,
+            reason="store_unavailable",
         )
     try:
         decision = await store.reserve(
@@ -1283,6 +1305,27 @@ def _poll_task_id(request: Request, config: HoldConfig) -> Optional[str]:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
+def _definitely_not_forwarded(exc: BaseException) -> bool:
+    """
+    True only for failures that happen before a connection/request exists.
+
+    A read timeout or a protocol error means the request may well have been
+    processed by the upstream (which is exactly what the client calls an
+    "ambiguous submit") — releasing the hold then would let the same credits be
+    spent twice while the real charge is still on its way.
+    """
+    return isinstance(
+        exc,
+        (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.PoolTimeout,
+            httpx.UnsupportedProtocol,
+            httpx.InvalidURL,
+        ),
+    )
+
+
 def _is_terminal_failure(payload: Any, config: HoldConfig) -> bool:
     if not config.failure_status_path or not config.failure_status_values:
         return False
@@ -1303,7 +1346,7 @@ async def _settle_hold_after_response(
     user_api_key_dict: Any,
     payload: Any,
     cost: Optional[float],
-    upstream_failed: bool,
+    upstream_status: int,
 ) -> None:
     """
     Keep the ledger in sync with what actually happened.
@@ -1316,7 +1359,17 @@ async def _settle_hold_after_response(
         return
 
     if hold_decision is not None:
-        if upstream_failed:
+        if upstream_status >= 500:
+            # The upstream may have accepted the task and failed afterwards:
+            # keep the money reserved until the TTL rather than release it.
+            verbose_proxy_logger.warning(
+                "feelfish: submit answered %s model=%s; hold kept until TTL",
+                upstream_status,
+                model_name,
+            )
+            return
+        if upstream_status >= 300:
+            # 4xx/3xx: not accepted, no charge will follow.
             await _release_hold(hold_store, hold_decision)
             return
         if not hold_decision.hold_id:
@@ -1330,10 +1383,21 @@ async def _settle_hold_after_response(
                 model_name,
             )
             return
-        try:
-            await hold_store.attach_task(hold_id=hold_decision.hold_id, task_id=task_id)
-        except Exception as exc:
-            verbose_proxy_logger.warning("feelfish: hold attach failed: %s", exc)
+        for attempt in range(2):
+            try:
+                await hold_store.attach_task(
+                    hold_id=hold_decision.hold_id, task_id=task_id
+                )
+                break
+            except Exception as exc:
+                if attempt == 1:
+                    # The task exists upstream and cannot be correlated: the
+                    # hold will sit until its TTL. Loud on purpose.
+                    verbose_proxy_logger.error(
+                        "feelfish: hold attach failed twice (task=%s): %s", task_id, exc
+                    )
+                else:
+                    await asyncio.sleep(0.05)
         return
 
     token = getattr(user_api_key_dict, "token", None)
@@ -1343,7 +1407,10 @@ async def _settle_hold_after_response(
     if not task_id:
         return
     try:
-        if cost is not None and cost > 0:
+        if upstream_status in set(hold_config.terminal_http_statuses):
+            # The task is gone (expired/unknown upstream): it will never report.
+            await hold_store.settle(token=token, task_id=task_id, grace_seconds=0)
+        elif cost is not None and cost > 0:
             await hold_store.settle(
                 token=token,
                 task_id=task_id,
