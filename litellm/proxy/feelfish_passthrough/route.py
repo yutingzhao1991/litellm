@@ -17,6 +17,7 @@ Why a dedicated route family instead of ``general_settings.pass_through_endpoint
 
 import asyncio
 import json
+import re
 import traceback
 import uuid
 from dataclasses import dataclass, field
@@ -47,7 +48,18 @@ from .config import (
     resolve_field_pricing,
     resolve_passthrough_config,
 )
-from .preauthorize import evaluate_preauthorize
+from .preauthorize import (
+    PreauthorizeConfig,
+    estimate_request_cost,
+    evaluate_preauthorize,
+)
+from .precharge import (
+    DbHoldStore,
+    HoldConfig,
+    HoldDecision,
+    InMemoryHoldStore,
+    extract_task_id,
+)
 from .spend import (
     FEELFISH_PROVIDER,
     PASS_THROUGH_CALL_TYPE,
@@ -56,7 +68,7 @@ from .spend import (
     record_feelfish_failure,
     record_feelfish_spend,
 )
-from .field_path import parse_json_lines
+from .field_path import lookup, parse_json_lines
 from .upstream import (
     IncomingBody,
     build_upstream_request,
@@ -90,6 +102,8 @@ class FeelfishDeps:
     llm_router: Any
     spend_recorder: SpendRecorder
     http_client: httpx.AsyncClient
+    # Credit-hold backend. ``None`` = resolve the production one lazily.
+    hold_store: Optional[Any] = None
 
 
 def get_feelfish_deps() -> FeelfishDeps:
@@ -176,16 +190,53 @@ async def handle_feelfish_request(
     except ValueError as exc:
         raise _invalid_request(str(exc), param="path") from exc
 
-    # Credit floor: refuse a billable request the key cannot afford *before* the
-    # upstream (which charges us for real) is called. Runs before the pre-call
-    # hooks so a rejected request never takes a rate-limit/concurrency slot.
-    _assert_preauthorized(
-        passthrough_config=passthrough_config,
-        request=request,
-        body=body,
-        user_api_key_dict=user_api_key_dict,
-        model_name=model_name,
+    # Credit gate, before the paid upstream is called (and before the pre-call
+    # hooks, so a rejected request never takes a rate-limit/concurrency slot):
+    # - with ``hold``: reserve the estimated cost (atomic, visible to every other
+    #   request) — this is what makes *concurrent* submits safe;
+    # - without ``hold``: the cheaper floor check only.
+    preauthorize_model = passthrough_config.preauthorize
+    hold_config = (
+        preauthorize_model.hold.to_hold_config()
+        if preauthorize_model is not None and preauthorize_model.hold is not None
+        else None
     )
+    hold_store: Optional[Any] = None
+    hold_decision: Optional[HoldDecision] = None
+    if preauthorize_model is not None:
+        core_preauthorize = preauthorize_model.to_preauthorize_config()
+        if hold_config is not None:
+            if _is_billable_method(request.method, core_preauthorize):
+                hold_store = await _resolve_hold_store(deps)
+                hold_decision = await _reserve_credit_hold(
+                    core=core_preauthorize,
+                    hold_config=hold_config,
+                    store=hold_store,
+                    body=body,
+                    user_api_key_dict=user_api_key_dict,
+                    model_name=model_name,
+                )
+                if not hold_decision.allowed:
+                    if hold_decision.reason == "store_unavailable" and not hold_config.require_hold:
+                        # Explicitly configured to keep serving without a ledger.
+                        _assert_preauthorized(
+                            passthrough_config=passthrough_config,
+                            request=request,
+                            body=body,
+                            user_api_key_dict=user_api_key_dict,
+                            model_name=model_name,
+                        )
+                        hold_decision = None
+                    else:
+                        raise _hold_rejection(hold_decision)
+        else:
+            _assert_preauthorized(
+                passthrough_config=passthrough_config,
+                request=request,
+                body=body,
+                user_api_key_dict=user_api_key_dict,
+                model_name=model_name,
+            )
 
     # Rate limits (RPM/TPM/concurrency) and other pre-call rejection hooks live in
     # the proxy hook pipeline, not in virtual-key auth: without this call,
@@ -210,6 +261,8 @@ async def handle_feelfish_request(
             deps.http_client, upstream_request, timeout=passthrough_config.timeout
         )
     except Exception as exc:
+        # The submit never reached a billable result: give the money back.
+        await _release_hold(hold_store, hold_decision)
         await record_feelfish_failure(
             model=model_name,
             request=request,
@@ -228,6 +281,17 @@ async def handle_feelfish_request(
         ) from exc
 
     if _should_stream(body, upstream_response):
+        # A streamed response is billed by this very request, so the hold has
+        # done its job once the charge is being written: keep it through the
+        # grace window and let the real spend take over.
+        if hold_store is not None and hold_decision is not None and hold_decision.hold_id:
+            try:
+                await hold_store.settle_hold(
+                    hold_id=hold_decision.hold_id,
+                    grace_seconds=hold_config.settle_grace_seconds if hold_config else 0,
+                )
+            except Exception as exc:
+                verbose_proxy_logger.warning("feelfish: hold settle failed: %s", exc)
         return _streaming_response(
             request=request,
             upstream_response=upstream_response,
@@ -250,6 +314,9 @@ async def handle_feelfish_request(
         start_time=start_time,
         user_api_key_dict=user_api_key_dict,
         deps=deps,
+        hold_config=hold_config,
+        hold_store=hold_store,
+        hold_decision=hold_decision,
     )
 
 
@@ -269,6 +336,9 @@ async def _buffered_response(
     start_time: datetime,
     user_api_key_dict: Any,
     deps: FeelfishDeps,
+    hold_config: Optional[HoldConfig] = None,
+    hold_store: Optional[Any] = None,
+    hold_decision: Optional[HoldDecision] = None,
 ) -> Response:
     try:
         content = await upstream_response.aread()
@@ -290,6 +360,7 @@ async def _buffered_response(
         raise
 
     is_error = upstream_response.status_code >= UPSTREAM_ERROR_STATUS
+    response_payload = _parse_json_content(content, upstream_response)
 
     billing: Optional[BillingResult] = None
     if not is_error or billing_config.bill_on_error:
@@ -297,7 +368,7 @@ async def _buffered_response(
             billing_config,
             body=body,
             response=upstream_response,
-            response_body=_parse_json_content(content, upstream_response),
+            response_body=response_payload,
             # `from: response_text` rules must work on buffered responses too
             # (single-line JSON, NDJSON bodies the upstream did not stream, ...).
             response_text=_decode_text_content(content, upstream_response),
@@ -324,6 +395,17 @@ async def _buffered_response(
             call_id=call_id,
             start_time=start_time,
         )
+    await _settle_hold_after_response(
+        request=request,
+        model_name=model_name,
+        hold_config=hold_config,
+        hold_store=hold_store,
+        hold_decision=hold_decision,
+        user_api_key_dict=user_api_key_dict,
+        payload=response_payload,
+        cost=billing.cost if billing is not None else None,
+        upstream_failed=is_error,
+    )
     await _close_upstream_response(upstream_response)
 
     headers = _build_response_headers(
@@ -1060,6 +1142,213 @@ def _is_textual(response: httpx.Response) -> bool:
 def _content_type_matches(response: httpx.Response, candidates: Sequence[str]) -> bool:
     content_type = (response.headers.get("content-type") or "").lower()
     return any(candidate in content_type for candidate in candidates)
+
+
+# --------------------------------------------------------------------------- #
+# Pre-deduction (credit holds)
+# --------------------------------------------------------------------------- #
+
+_HOLD_STORE: Optional[Any] = None
+_HOLD_STORE_LOCK = asyncio.Lock()
+
+
+async def _resolve_hold_store(deps: FeelfishDeps) -> Any:
+    """
+    The hold backend: injected (tests) or the production DB store.
+
+    Without a Prisma client the proxy is not DB-backed at all (single process),
+    so a process-local ledger is equivalent; with one, holds must live in the DB
+    or two workers would each keep their own.
+    """
+    if deps.hold_store is not None:
+        return deps.hold_store
+    global _HOLD_STORE
+    if _HOLD_STORE is not None:
+        return _HOLD_STORE
+    async with _HOLD_STORE_LOCK:
+        if _HOLD_STORE is not None:
+            return _HOLD_STORE
+        prisma_client = None
+        try:
+            from litellm.proxy.proxy_server import prisma_client as _pc
+
+            prisma_client = _pc
+        except Exception:
+            prisma_client = None
+        if prisma_client is None:
+            verbose_proxy_logger.warning(
+                "feelfish: no prisma client - credit holds are process-local (single worker only)"
+            )
+            _HOLD_STORE = InMemoryHoldStore()
+        else:
+            _HOLD_STORE = DbHoldStore(prisma_client)
+        return _HOLD_STORE
+
+
+def _is_billable_method(method: str, config: PreauthorizeConfig) -> bool:
+    return (method or "").strip().upper() in {item.upper() for item in config.methods}
+
+
+async def _reserve_credit_hold(
+    *,
+    core: PreauthorizeConfig,
+    hold_config: HoldConfig,
+    store: Any,
+    body: IncomingBody,
+    user_api_key_dict: Any,
+    model_name: str,
+) -> HoldDecision:
+    estimate, source, _rules = estimate_request_cost(core, body.json_body)
+    token = getattr(user_api_key_dict, "token", None)
+    if not isinstance(token, str) or not token.strip():
+        # Master key / non-DB caller: there is no key budget to reserve against.
+        return HoldDecision(
+            allowed=True,
+            hold_id=None,
+            required_cost=estimate,
+            remaining=None,
+            reason="no_key",
+        )
+    try:
+        decision = await store.reserve(
+            token=token,
+            model=model_name,
+            amount_usd=estimate,
+            config=hold_config,
+            overdraft_allowance=core.overdraft_allowance,
+        )
+    except Exception as exc:  # DB down / table missing / lock timeout
+        verbose_proxy_logger.warning(
+            "feelfish: credit hold failed model=%s error=%s", model_name, exc
+        )
+        return HoldDecision(
+            allowed=False,
+            hold_id=None,
+            required_cost=estimate,
+            remaining=None,
+            reason="store_unavailable",
+        )
+    if not decision.allowed:
+        return decision
+    verbose_proxy_logger.debug(
+        "feelfish: hold reserved model=%s amount=%.6f remaining=%s source=%s",
+        model_name,
+        decision.required_cost,
+        decision.remaining,
+        source,
+    )
+    return decision
+
+
+def _hold_rejection(decision: HoldDecision) -> ProxyException:
+    if decision.reason == "store_unavailable":
+        return ProxyException(
+            message="Credit reservation is temporarily unavailable. Please retry.",
+            type="precharge_unavailable",
+            param=None,
+            code=503,
+        )
+    return ProxyException(
+        message=(
+            "Insufficient credits for this request: the estimated cost exceeds "
+            "the remaining balance."
+        ),
+        type="insufficient_credits",
+        param=None,
+        code=402,
+    )
+
+
+async def _release_hold(store: Optional[Any], decision: Optional[HoldDecision]) -> None:
+    if store is None or decision is None or not decision.hold_id:
+        return
+    try:
+        await store.release(hold_id=decision.hold_id)
+    except Exception as exc:  # releasing must never mask the original failure
+        verbose_proxy_logger.warning("feelfish: hold release failed: %s", exc)
+
+
+def _poll_task_id(request: Request, config: HoldConfig) -> Optional[str]:
+    try:
+        match = re.search(config.poll_task_id_regex, request.url.path)
+    except re.error:
+        return None
+    if match is None:
+        return None
+    value = match.groupdict().get("task_id")
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _is_terminal_failure(payload: Any, config: HoldConfig) -> bool:
+    if not config.failure_status_path or not config.failure_status_values:
+        return False
+    value = lookup(payload, config.failure_status_path)
+    if value is None:
+        return False
+    text = str(value).strip().lower()
+    return text in {item.strip().lower() for item in config.failure_status_values}
+
+
+async def _settle_hold_after_response(
+    *,
+    request: Request,
+    model_name: str,
+    hold_config: Optional[HoldConfig],
+    hold_store: Optional[Any],
+    hold_decision: Optional[HoldDecision],
+    user_api_key_dict: Any,
+    payload: Any,
+    cost: Optional[float],
+    upstream_failed: bool,
+) -> None:
+    """
+    Keep the ledger in sync with what actually happened.
+
+    - submit: attach the upstream task id (the poll's only correlation key);
+    - poll: release on success (cost > 0) or on a terminal failure marker;
+    - anything else: leave the hold; it expires by TTL.
+    """
+    if hold_config is None or hold_store is None:
+        return
+
+    if hold_decision is not None:
+        if upstream_failed:
+            await _release_hold(hold_store, hold_decision)
+            return
+        if not hold_decision.hold_id:
+            return
+        task_id = extract_task_id(payload, hold_config.submit_task_id_path)
+        if not task_id:
+            # The task may exist upstream: keeping the hold is the safe side
+            # (it expires by itself). Releasing here would reopen the hole.
+            verbose_proxy_logger.warning(
+                "feelfish: no task id in submit response model=%s; hold kept until TTL",
+                model_name,
+            )
+            return
+        try:
+            await hold_store.attach_task(hold_id=hold_decision.hold_id, task_id=task_id)
+        except Exception as exc:
+            verbose_proxy_logger.warning("feelfish: hold attach failed: %s", exc)
+        return
+
+    token = getattr(user_api_key_dict, "token", None)
+    if not isinstance(token, str) or not token.strip():
+        return
+    task_id = _poll_task_id(request, hold_config)
+    if not task_id:
+        return
+    try:
+        if cost is not None and cost > 0:
+            await hold_store.settle(
+                token=token,
+                task_id=task_id,
+                grace_seconds=hold_config.settle_grace_seconds,
+            )
+        elif _is_terminal_failure(payload, hold_config):
+            await hold_store.settle(token=token, task_id=task_id, grace_seconds=0)
+    except Exception as exc:
+        verbose_proxy_logger.warning("feelfish: hold settle failed: %s", exc)
 
 
 def _origin_value(user_api_key_dict: Any, name: str) -> Optional[float]:

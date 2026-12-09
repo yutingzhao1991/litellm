@@ -46,6 +46,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .field_path import lookup
+from .precharge import HoldConfig
 
 
 @dataclass(frozen=True)
@@ -86,6 +87,9 @@ class PreauthorizeConfig:
     #   value we did not enumerate (portrait size, a new tier) cannot be priced
     #   at the cheaper tier.
     unmatched_tier: str = "base"
+    # Server-side pre-deduction. ``None`` = only the floor check runs (weaker:
+    # concurrent submits can each pass before either charge lands).
+    hold: Optional[HoldConfig] = None
 
 
 @dataclass(frozen=True)

@@ -31,6 +31,7 @@ from pydantic import (
 )
 
 from .preauthorize import PreauthorizeConfig, PreauthorizeRule
+from .precharge import HoldConfig
 
 RESPONSE_FIELD_PRICING_KEY = "response_field_pricing"
 
@@ -207,6 +208,78 @@ class PreauthorizeRuleConfig(BaseModel):
         return self
 
 
+class PreauthorizeHoldConfig(BaseModel):
+    """
+    Server-side pre-deduction for one model.
+
+    Present = reserve the estimated cost before forwarding and settle it when the
+    task reports back. Absent = only the (cheaper, weaker) floor check runs.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    ttl_seconds: int = 7200
+    settle_grace_seconds: int = 120
+    submit_task_id_path: str = "output.task_id"
+    poll_task_id_regex: str = r"/tasks/(?P<task_id>[^/?#]+)"
+    failure_status_path: Optional[str] = None
+    failure_status_values: List[str] = Field(default_factory=list)
+    # Refuse the request when the reservation cannot be persisted: silently
+    # skipping the hold would reopen the exact hole it exists to close.
+    require_hold: bool = True
+
+    @field_validator("ttl_seconds")
+    @classmethod
+    def _positive_ttl(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("ttl_seconds must be > 0")
+        return value
+
+    @field_validator("settle_grace_seconds")
+    @classmethod
+    def _non_negative_grace(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("settle_grace_seconds must be >= 0")
+        return value
+
+    @field_validator("submit_task_id_path")
+    @classmethod
+    def _non_empty_task_path(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("submit_task_id_path must be a non-empty string")
+        return value.strip()
+
+    @field_validator("poll_task_id_regex")
+    @classmethod
+    def _valid_poll_regex(cls, value: str) -> str:
+        try:
+            compiled = re.compile(value)
+        except re.error as exc:
+            raise ValueError(f"poll_task_id_regex is not valid: {exc}") from exc
+        if "task_id" not in compiled.groupindex:
+            raise ValueError("poll_task_id_regex must capture a named group `task_id`")
+        return value
+
+    @model_validator(mode="after")
+    def _failure_values_need_a_path(self) -> "PreauthorizeHoldConfig":
+        if self.failure_status_path and not self.failure_status_values:
+            raise ValueError("failure_status_path needs failure_status_values")
+        if self.failure_status_values and not self.failure_status_path:
+            raise ValueError("failure_status_values needs failure_status_path")
+        return self
+
+    def to_hold_config(self) -> HoldConfig:
+        return HoldConfig(
+            ttl_seconds=self.ttl_seconds,
+            settle_grace_seconds=self.settle_grace_seconds,
+            submit_task_id_path=self.submit_task_id_path,
+            poll_task_id_regex=self.poll_task_id_regex,
+            failure_status_path=self.failure_status_path,
+            failure_status_values=tuple(self.failure_status_values),
+            require_hold=self.require_hold,
+        )
+
+
 class PreauthorizeConfigModel(BaseModel):
     """
     ``passthrough.preauthorize``: refuse a request whose estimated cost the key
@@ -225,6 +298,8 @@ class PreauthorizeConfigModel(BaseModel):
     overdraft_allowance: float = 0.0
     methods: List[str] = Field(default_factory=lambda: ["POST"])
     unmatched_tier: Literal["base", "max_cost"] = "base"
+    # Omitted = floor check only (no reservation).
+    hold: Optional[PreauthorizeHoldConfig] = None
 
     @field_validator("max_cost")
     @classmethod
@@ -254,6 +329,7 @@ class PreauthorizeConfigModel(BaseModel):
             overdraft_allowance=self.overdraft_allowance,
             methods=tuple(self.methods),
             unmatched_tier=self.unmatched_tier,
+            hold=self.hold.to_hold_config() if self.hold is not None else None,
             rules=tuple(
                 PreauthorizeRule(
                     path=rule.path,

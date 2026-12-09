@@ -40,6 +40,8 @@ CHARACTER_RULE = {
 class _FakeKeyAuth:
     api_key = "sk-test"
     user_id = "user-1"
+    # Hashed token = the `LiteLLM_VerificationToken.token` value (holds key off it).
+    token = "sk-test"
     # Budget fields are optional on the real auth object; the pre-flight guard is
     # only active for deployments that declare `passthrough.preauthorize`.
     spend: Optional[float] = None
@@ -106,7 +108,10 @@ def _deployment(
 
 
 def _build_app(
-    deployment: Optional[Dict[str, Any]], upstream_handler, key_auth: Any = None
+    deployment: Optional[Dict[str, Any]],
+    upstream_handler,
+    key_auth: Any = None,
+    hold_store: Any = None,
 ) -> tuple:
     recorder = _RecordingSpendRecorder()
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream_handler))
@@ -115,6 +120,7 @@ def _build_app(
         llm_router=_FakeRouter(deployment, merged),
         spend_recorder=recorder,
         http_client=http_client,
+        hold_store=hold_store,
     )
     app = FastAPI()
     # Mirror the production error contract for ProxyException.
@@ -588,5 +594,74 @@ def test_preauthorize_never_blocks_task_polling():
         response = client.get("/feelfish/doubao-tts/tasks/task-1")
         assert response.status_code == 200
         assert len(captured) == 1
+    finally:
+        client.close()
+
+
+def _hold_deployment(**hold_overrides: Any) -> Dict[str, Any]:
+    hold: Dict[str, Any] = {
+        "ttl_seconds": 600,
+        "settle_grace_seconds": 0,
+        "submit_task_id_path": "id",
+    }
+    hold.update(hold_overrides)
+    return _deployment(
+        passthrough={
+            "preauthorize": {
+                "max_cost": 2.4,
+                "rules": [{"path": "duration", "unit": "second", "unit_price": 0.1}],
+                "hold": hold,
+            }
+        }
+    )
+
+
+def test_concurrent_submits_are_blocked_by_the_hold():
+    from litellm.proxy.feelfish_passthrough.precharge import InMemoryHoldStore
+
+    store = InMemoryHoldStore()
+    store.seed_balance("sk-test", max_budget=1.0, spend=0.0)
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "cgt-1"})
+        return httpx.Response(200, json={"usage": {"text_words": 100}})
+
+    client, _recorder, _http = _build_app(
+        _hold_deployment(), upstream, hold_store=store
+    )
+    try:
+        first = client.post("/feelfish/doubao-tts", json={"duration": 6})
+        assert first.status_code == 200
+        # 0.6 reserved against a 1.0 budget → the second submit cannot pass even
+        # though `spend` has not moved at all yet.
+        second = client.post("/feelfish/doubao-tts", json={"duration": 6})
+        assert second.status_code == 402
+        assert second.json()["error"]["type"] == "insufficient_credits"
+
+        # The terminal poll settles the hold; room is available again.
+        poll = client.get("/feelfish/doubao-tts/tasks/cgt-1")
+        assert poll.status_code == 200
+        third = client.post("/feelfish/doubao-tts", json={"duration": 6})
+        assert third.status_code == 200
+    finally:
+        client.close()
+
+
+def test_unavailable_hold_store_fails_closed():
+    class _BrokenStore:
+        async def reserve(self, **_kwargs: Any) -> Any:
+            raise RuntimeError("db down")
+
+    def upstream(request: httpx.Request) -> httpx.Response:  # pragma: no cover
+        raise AssertionError("upstream must not be called")
+
+    client, _recorder, _http = _build_app(
+        _hold_deployment(), upstream, hold_store=_BrokenStore()
+    )
+    try:
+        response = client.post("/feelfish/doubao-tts", json={"duration": 6})
+        assert response.status_code == 503
+        assert response.json()["error"]["type"] == "precharge_unavailable"
     finally:
         client.close()

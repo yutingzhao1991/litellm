@@ -13,6 +13,11 @@ from litellm.proxy.feelfish_passthrough.preauthorize import (
     estimate_request_cost,
     evaluate_preauthorize,
 )
+from litellm.proxy.feelfish_passthrough.precharge import (
+    HoldConfig,
+    InMemoryHoldStore,
+    extract_task_id,
+)
 
 
 def _config(**overrides):
@@ -264,3 +269,108 @@ def test_config_converter_keeps_rule_shape():
     config: PreauthorizeConfig = _config()
     assert isinstance(config.rules[0], PreauthorizeRule)
     assert config.methods == ("POST",)
+
+
+# --------------------------------------------------------------------------- #
+# credit holds (pre-deduction)
+# --------------------------------------------------------------------------- #
+
+
+def _hold_store(max_budget=1.0, spend=0.0):
+    store = InMemoryHoldStore()
+    store.seed_balance("sk-test", max_budget=max_budget, spend=spend)
+    return store
+
+
+HOLD = HoldConfig(ttl_seconds=600, settle_grace_seconds=0, submit_task_id_path="id")
+
+
+@pytest.mark.asyncio
+async def test_hold_reserves_against_the_same_balance():
+    store = _hold_store()
+    first = await store.reserve(
+        token="sk-test", model="video", amount_usd=0.6, config=HOLD
+    )
+    assert first.allowed is True and first.hold_id
+    # Concurrent submit: the first hold is already visible to the second check.
+    second = await store.reserve(
+        token="sk-test", model="video", amount_usd=0.6, config=HOLD
+    )
+    assert second.allowed is False
+    assert second.reason == "insufficient_credits"
+    assert second.remaining == pytest.approx(0.4)
+
+
+@pytest.mark.asyncio
+async def test_settle_releases_after_grace_and_makes_room_again():
+    store = _hold_store()
+    first = await store.reserve(
+        token="sk-test", model="video", amount_usd=0.6, config=HOLD
+    )
+    await store.attach_task(hold_id=first.hold_id, task_id="cgt-1")
+    await store.settle(token="sk-test", task_id="cgt-1", grace_seconds=0)
+    again = await store.reserve(
+        token="sk-test", model="video", amount_usd=0.6, config=HOLD
+    )
+    assert again.allowed is True
+
+
+@pytest.mark.asyncio
+async def test_grace_keeps_the_hold_counted():
+    store = _hold_store()
+    first = await store.reserve(
+        token="sk-test", model="video", amount_usd=0.6, config=HOLD
+    )
+    await store.settle(token="sk-test", task_id="missing", grace_seconds=0)
+    await store.attach_task(hold_id=first.hold_id, task_id="cgt-2")
+    await store.settle(token="sk-test", task_id="cgt-2", grace_seconds=300)
+    blocked = await store.reserve(
+        token="sk-test", model="video", amount_usd=0.6, config=HOLD
+    )
+    assert blocked.allowed is False
+
+
+@pytest.mark.asyncio
+async def test_release_frees_the_reservation():
+    store = _hold_store()
+    first = await store.reserve(
+        token="sk-test", model="video", amount_usd=0.6, config=HOLD
+    )
+    await store.release(hold_id=first.hold_id)
+    again = await store.reserve(
+        token="sk-test", model="video", amount_usd=0.6, config=HOLD
+    )
+    assert again.allowed is True
+
+
+@pytest.mark.asyncio
+async def test_hold_never_blocks_an_unlimited_key():
+    store = _hold_store(max_budget=None)
+    decision = await store.reserve(
+        token="sk-test", model="video", amount_usd=999.0, config=HOLD
+    )
+    assert decision.allowed is True
+    assert decision.reason == "no_budget_limit"
+
+
+@pytest.mark.asyncio
+async def test_expired_hold_stops_counting(monkeypatch):
+    import litellm.proxy.feelfish_passthrough.precharge as precharge
+
+    store = _hold_store()
+    await store.reserve(token="sk-test", model="video", amount_usd=0.6, config=HOLD)
+    later = precharge.time.time() + 3600
+    monkeypatch.setattr(precharge.time, "time", lambda: later)
+    again = await store.reserve(
+        token="sk-test", model="video", amount_usd=0.6, config=HOLD
+    )
+    assert again.allowed is True
+
+
+def test_extract_task_id_reads_strings_and_numbers():
+    assert extract_task_id({"output": {"task_id": "task-1"}}, "output.task_id") == "task-1"
+    assert extract_task_id({"id": 123}, "id") == "123"
+    assert extract_task_id({"id": 1.5}, "id") == "1.5"
+    assert extract_task_id({}, "output.task_id") is None
+    assert extract_task_id({"id": "   "}, "id") is None
+    assert extract_task_id({"id": {"nested": 1}}, "id") is None
