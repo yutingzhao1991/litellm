@@ -254,6 +254,10 @@ async def handle_feelfish_request(
         # in-flight requests' concurrency usage — a fail-open bypass — whereas a
         # leaked slot only over-restricts until it expires. Upstream LiteLLM has
         # the same behaviour for pre-call rejections.
+        #
+        # The credit hold, however, must be given back: the upstream was never
+        # called, so nothing will ever settle it.
+        await _release_hold(hold_store, hold_decision)
         raise
 
     try:
