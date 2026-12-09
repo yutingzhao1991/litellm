@@ -1255,6 +1255,19 @@ async def _reserve_credit_hold(
             reason="store_unavailable",
         )
     if not decision.allowed:
+        # Rejections are rare and are exactly what an operator needs when a
+        # customer reports "my balance is fine but it says insufficient": log
+        # the numbers behind the decision (no key material, no user identity).
+        verbose_proxy_logger.warning(
+            "feelfish: credit hold rejected model=%s reason=%s required=%.6f "
+            "remaining=%s overdraft_allowance=%.6f source=%s",
+            model_name,
+            decision.reason,
+            decision.required_cost,
+            decision.remaining,
+            core.overdraft_allowance,
+            source,
+        )
         return decision
     verbose_proxy_logger.debug(
         "feelfish: hold reserved model=%s amount=%.6f remaining=%s source=%s",
