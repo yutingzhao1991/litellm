@@ -328,12 +328,15 @@ class DbHoldStore:
                 token,
             )
             if not rows:
+                # No virtual-key row for this token: master key / JWT / internal
+                # caller. There is no per-key budget to reserve against, and
+                # blocking it would break admin and smoke traffic.
                 return HoldDecision(
-                    allowed=False,
+                    allowed=True,
                     hold_id=None,
                     required_cost=amount_usd,
                     remaining=None,
-                    reason="store_unavailable",
+                    reason="no_key",
                 )
             row = rows[0]
             max_budget = _optional_float(row.get("max_budget"))
