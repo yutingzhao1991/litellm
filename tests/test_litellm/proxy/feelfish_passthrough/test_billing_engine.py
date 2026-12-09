@@ -372,3 +372,129 @@ def test_invalid_config_is_rejected():
         parse_billing_config({"rules": [{"path": "a", "aggregate": "median"}]})
     with pytest.raises(ValueError, match="not configured"):
         parse_billing_config(None)
+
+
+# --------------------------------------------------------------------------- #
+# conditional pricing (resolution / quality tiers)
+# --------------------------------------------------------------------------- #
+
+
+def _tiered_config(**overrides):
+    payload = {
+        "rules": [
+            {
+                "from": "response_body",
+                "path": "usage.output_video_duration",
+                "unit": "second",
+                "unit_price": 0.2,
+                "when_from": "response_body",
+                "when_path": "usage.SR",
+                "when_values": ["1080"],
+            },
+            {
+                "from": "response_body",
+                "path": "usage.output_video_duration",
+                "unit": "second",
+                "unit_price": 0.1,
+                "when_from": "response_body",
+                "when_path": "usage.SR",
+                "when_values": ["720"],
+            },
+        ],
+        "on_missing": "fallback",
+        "fallback": [
+            {
+                "from": "response_body",
+                "path": "usage.duration",
+                "unit": "second",
+                "unit_price": 0.2,
+            }
+        ],
+    }
+    payload.update(overrides)
+    return parse_billing_config(payload)
+
+
+def test_conditional_rule_applies_for_the_matching_tier():
+    config = _tiered_config()
+    result = evaluate_billing(
+        config,
+        BillingContext(
+            request_body={},
+            response_body={"usage": {"output_video_duration": 5, "SR": 720}},
+        ),
+    )
+    assert result.cost == pytest.approx(0.5)
+
+
+def test_conditional_rule_is_skipped_for_other_tiers_without_fallback():
+    config = _tiered_config()
+    result = evaluate_billing(
+        config,
+        BillingContext(
+            request_body={},
+            response_body={"usage": {"output_video_duration": 5, "SR": 480}},
+        ),
+    )
+    # No tier matched: the skipped rules must not multiply or fire the required
+    # chain by themselves. (A real deployment adds a fallback for this case.)
+    assert result.cost == 0.0
+    skipped = [rule for rule in result.rules if rule.skipped]
+    assert len(skipped) == 2
+
+
+def test_conditional_rule_reads_the_request_body_for_endpoint_tiers():
+    config = parse_billing_config(
+        {
+            "rules": [
+                {
+                    "from": "response_body",
+                    "path": "usage.output_video_duration",
+                    "unit": "second",
+                    "unit_price": 0.15,
+                    "when_path": "parameters.resolution",
+                    "when_values": ["1080P"],
+                },
+                {
+                    "from": "response_body",
+                    "path": "usage.output_video_duration",
+                    "unit": "second",
+                    "unit_price": 0.08,
+                    "when_path": "parameters.resolution",
+                    "when_values": ["720P"],
+                },
+            ]
+        }
+    )
+    high = evaluate_billing(
+        config,
+        BillingContext(
+            request_body={"parameters": {"resolution": "1080P"}},
+            response_body={"usage": {"output_video_duration": 2}},
+        ),
+    )
+    low = evaluate_billing(
+        config,
+        BillingContext(
+            request_body={"parameters": {"resolution": "720P"}},
+            response_body={"usage": {"output_video_duration": 2}},
+        ),
+    )
+    assert high.cost == pytest.approx(0.3)
+    assert low.cost == pytest.approx(0.16)
+
+
+def test_invalid_when_config_is_rejected():
+    with pytest.raises(Exception):
+        parse_billing_config(
+            {
+                "rules": [
+                    {
+                        "from": "response_body",
+                        "path": "usage.x",
+                        "unit_price": 1,
+                        "when_path": "usage.SR",
+                    }
+                ]
+            }
+        )

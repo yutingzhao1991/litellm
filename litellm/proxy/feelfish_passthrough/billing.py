@@ -19,6 +19,7 @@ Design notes
 """
 
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
@@ -54,6 +55,10 @@ class RuleResult:
     value: Optional[float]
     matched: bool
     cost: float
+    # The rule's ``when`` condition did not apply to this request (e.g. a 1080P
+    # surcharge on a 720P request). Not a failure: contributes 0 and must not
+    # trigger the required/fallback chain.
+    skipped: bool = False
 
     def to_breakdown(self) -> Dict[str, Any]:
         return {
@@ -67,6 +72,7 @@ class RuleResult:
             "scale": self.rule.scale,
             "required": self.rule.required,
             "matched": self.matched,
+            "skipped": self.skipped,
             "cost": self.cost,
         }
 
@@ -241,6 +247,22 @@ def _evaluate_rules(
     matched_any = False
 
     for rule in rules:
+        when_status = _when_status(rule, context)
+        if when_status == "absent" and rule.when_missing == "fallback":
+            # Exhaustive tier list and this request's tier is unknown: the
+            # estimate is not reliable, so hand it to the fallback chain.
+            results.append(
+                RuleResult(rule=rule, value=None, matched=False, cost=0.0, skipped=True)
+            )
+            # Forced, regardless of ``required``: the tier list is exhaustive and
+            # we cannot tell which price applies.
+            missing_required.append(rule.path)
+            continue
+        if when_status not in ("none", "matched"):
+            results.append(
+                RuleResult(rule=rule, value=None, matched=False, cost=0.0, skipped=True)
+            )
+            continue
         value = _resolve_rule_value(rule, context)
         if value is None:
             results.append(RuleResult(rule=rule, value=None, matched=False, cost=0.0))
@@ -260,6 +282,52 @@ def _evaluate_rules(
         missing_required=missing_required,
         matched_any=matched_any,
     )
+
+
+WhenStatus = str
+
+
+def _when_status(rule: BillingRule, context: BillingContext) -> WhenStatus:
+    """
+    Conditional pricing: does this rule apply to *this* request?
+
+    - no ``when_path`` -> always applies;
+    - the field is absent -> applies (upstream default tier; the unconditional
+      base rule stays authoritative);
+    - the field is present and matches -> applies;
+    - present and does not match -> skipped (contributes 0, no fallback).
+    """
+    if not rule.when_path:
+        return "none"
+    source = rule.when_from
+    if source == FieldSource.REQUEST_BODY:
+        container = context.request_body
+    elif source == FieldSource.RESPONSE_BODY:
+        container = context.response_body
+    elif source == FieldSource.RESPONSE_TEXT:
+        container = context.response_text
+    else:
+        container = context.response_headers
+    raw = lookup(container, rule.when_path) if source != FieldSource.RESPONSE_TEXT else None
+    if raw is None and source == FieldSource.RESPONSE_TEXT and context.response_text:
+        values = parse_json_lines(context.response_text)
+        raw = [lookup(item, rule.when_path) for item in values]
+        raw = [value for value in raw if value is not None] or None
+    if raw is None:
+        return "absent"
+    values = raw if isinstance(raw, list) else [raw]
+    for value in values:
+        text = str(value).strip()
+        if rule.when_values:
+            if text.lower() in {item.strip().lower() for item in rule.when_values}:
+                return "matched"
+        if rule.when_regex:
+            try:
+                if re.fullmatch(rule.when_regex, text) is not None:
+                    return "matched"
+            except re.error:
+                return "unmatched"
+    return "unmatched"
 
 
 def _resolve_rule_value(

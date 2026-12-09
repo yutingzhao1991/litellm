@@ -100,6 +100,19 @@ class BillingRule(BaseModel):
     unit: Optional[str] = None
     unit_price: float = 0.0
     required: bool = False
+    # Conditional pricing (resolution tiers, quality tiers, ...): the rule only
+    # applies when the *request* field matches. Non-matching rules contribute 0
+    # and are marked ``skipped`` — they must not trigger the required/fallback
+    # chain, because "this tier was not requested" is not "pricing broke".
+    when_from: FieldSource = FieldSource.REQUEST_BODY
+    when_path: Optional[str] = None
+    when_values: List[str] = Field(default_factory=list)
+    when_regex: Optional[str] = None
+    # What to do when the ``when`` field is absent: ``skip`` (default; the base
+    # rule or another tier is authoritative) or ``fallback`` (treat the estimate
+    # as unresolved so the fallback chain prices it — the safe choice for
+    # exhaustive tier lists such as 480P/720P/1080P).
+    when_missing: str = "skip"
 
     @field_validator("path")
     @classmethod
@@ -107,6 +120,39 @@ class BillingRule(BaseModel):
         if not value or not value.strip():
             raise ValueError("billing rule 'path' must be a non-empty string")
         return value.strip()
+
+    @field_validator("when_path")
+    @classmethod
+    def _when_path_not_empty(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return value
+        if not value.strip():
+            raise ValueError("when_path must be a non-empty string")
+        return value.strip()
+
+    @field_validator("when_regex")
+    @classmethod
+    def _valid_when_regex(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return value
+        try:
+            re.compile(value)
+        except re.error as exc:
+            raise ValueError(f"when_regex is not a valid regular expression: {exc}") from exc
+        return value
+
+    @field_validator("when_missing")
+    @classmethod
+    def _when_missing_policy(cls, value: str) -> str:
+        if value not in ("skip", "fallback"):
+            raise ValueError("when_missing must be 'skip' or 'fallback'")
+        return value
+
+    @model_validator(mode="after")
+    def _when_needs_a_predicate(self) -> "BillingRule":
+        if self.when_path and not self.when_values and not self.when_regex:
+            raise ValueError("a billing rule with when_path needs when_values or when_regex")
+        return self
 
     @field_validator("scale", "unit_price")
     @classmethod
@@ -166,9 +212,15 @@ class PreauthorizeRuleConfig(BaseModel):
     scale: float = 1.0
     unit: Optional[str] = None
     required: bool = True
+    when_from: FieldSource = FieldSource.REQUEST_BODY
     when_path: Optional[str] = None
     when_values: List[str] = Field(default_factory=list)
     when_regex: Optional[str] = None
+    # What to do when the ``when`` field is absent: ``skip`` (default; the base
+    # rule or another tier is authoritative) or ``fallback`` (treat the estimate
+    # as unresolved so the fallback chain prices it — the safe choice for
+    # exhaustive tier lists such as 480P/720P/1080P).
+    when_missing: str = "skip"
 
     @field_validator("path", "when_path")
     @classmethod
