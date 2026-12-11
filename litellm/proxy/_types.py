@@ -53,6 +53,7 @@ from litellm.types.utils import (
 )
 from litellm.types.videos.main import VideoObject
 
+from .error_message_sanitizer import sanitize_client_error_message
 from .types_utils.utils import get_instance_fn, validate_custom_validate_return_type
 
 if TYPE_CHECKING:
@@ -3233,9 +3234,14 @@ class ProxyException(Exception):
             self.code = "401"
 
     def to_dict(self) -> dict:
-        """Converts the ProxyException instance to a dictionary."""
+        """Converts the ProxyException instance to a dictionary.
+
+        ``message`` 是唯一发给调用方的错误文案：Router 追加的兜底/模型组诊断、
+        整份 fallbacks 配置与上游请求回显在这里归一化（见
+        ``litellm.proxy.error_message_sanitizer``）。异常对象与日志仍是原始异常。
+        """
         error_dict: Dict[str, Optional[Union[str, Dict]]] = {
-            "message": self.message,
+            "message": sanitize_client_error_message(self.message),
             "type": self.type,
             "param": self.param,
             "code": self.code,
