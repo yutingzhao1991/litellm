@@ -64,8 +64,13 @@ _ROUTER_DOC_HINT_LINE_RE = re.compile(
 # 剩下的 ``Fallbacks=[...]`` 配置块（括号内可能嵌套）。混在正文里的同名子串不动。
 _FALLBACKS_BLOB_RE = re.compile(r"(?m)^[ \t]*Fallbacks\s*=\s*(?=\[)")
 
-_RECEIVED_MODEL_GROUP_RE = re.compile(r"\s*Received Model Group\s*=\s*(\S+)")
-_FALLBACK_ERROR_RE = re.compile(r"\s*Error doing the fallback\s*:\s*")
+# Router 把 ``. Received Model Group=<group>`` 拼在上一句末尾，所以只认「行首」或
+# 「句末 `. `」两处；正文（工具参数、用户贴进来的报错）里的同名子串不动。
+_RECEIVED_MODEL_GROUP_RE = re.compile(
+    r"(?m)(?:(?P<dot>\.)\s*|^[ \t]*|\n)\s*" r"Received Model Group\s*=\s*(?P<group>\S+)"
+)
+# Router 恒以 ``\nError doing the fallback: …`` 追加，只认行首。
+_FALLBACK_ERROR_RE = re.compile(r"(?m)^[ \t]*Error doing the fallback\s*:\s*")
 
 # ``litellm.AuthenticationError: AuthenticationError: ...`` 这类重复类名前缀。
 _DUPLICATE_CLASS_RE = re.compile(
@@ -216,10 +221,14 @@ def _drop_config_paragraphs(text: str) -> str:
 
 def _label_router_markers(text: str) -> str:
     """把路由内部标记（模型组 / 兜底失败）换成短标签，各占一行。"""
-    text = _RECEIVED_MODEL_GROUP_RE.sub(
-        lambda match: "\nmodel group: " + match.group(1), text
-    )
+    text = _RECEIVED_MODEL_GROUP_RE.sub(_label_received_model_group, text)
     return _FALLBACK_ERROR_RE.sub("\nfallback error: ", text)
+
+
+def _label_received_model_group(match: "re.Match[str]") -> str:
+    # Router 用 ``. Received Model Group=`` 接在上一句末尾：保留句号，标记另起一行。
+    prefix = ".\n" if match.group("dot") else "\n"
+    return prefix + "model group: " + match.group("group")
 
 
 def _collapse_duplicate_class_prefixes(text: str) -> str:
