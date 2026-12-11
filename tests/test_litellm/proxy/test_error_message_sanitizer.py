@@ -104,10 +104,13 @@ class TestSanitizeClientErrorMessage:
         )
 
     def test_should_keep_actionable_messages_untouched(self):
+        # 产品文案（含排版）一个字符都不该被改写：只有命中网关噪音才走归一化。
+        product_message = "内容被安全策略拦截。\n\n请调整后重试。  \n"
         for message in (
             "Budget has been exceeded! Current cost: 2.5, Max budget: 1.0",
             "No deployments available for selected model, Try again in 5 seconds",
             "litellm.BadRequestError: OpenAIException - InvalidParameter: temperature",
+            product_message,
         ):
             assert sanitize_client_error_message(message) == message
 

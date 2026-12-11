@@ -73,6 +73,14 @@ def sanitize_client_error_message(message: Optional[str]) -> str:
     if not message:
         return ""
     text = str(message)
+    cleaned = _strip_router_noise(text)
+    if cleaned == text:
+        # 没命中任何网关噪音：原样返回，不要改写产品文案的排版。
+        return _truncate(text)
+    return _truncate(_tidy_lines(cleaned))
+
+
+def _strip_router_noise(text: str) -> str:
     text = _drop_balanced_blocks(text, _RECEIVED_MESSAGES_RE)
     text = _rewrite_fallback_candidates(text)
     text = _rewrite_no_fallback_notes(text)
@@ -80,9 +88,7 @@ def sanitize_client_error_message(message: Optional[str]) -> str:
     text = _label_router_markers(text)
     for blob_re in _FALLBACKS_BLOB_RES:
         text = _drop_balanced_blocks(text, blob_re)
-    text = _collapse_duplicate_class_prefixes(text)
-    text = _tidy_lines(text)
-    return _truncate(text)
+    return _collapse_duplicate_class_prefixes(text)
 
 
 def _balanced_end(text: str, open_index: int) -> Optional[int]:
