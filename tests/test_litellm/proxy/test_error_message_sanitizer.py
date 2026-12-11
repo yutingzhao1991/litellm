@@ -60,7 +60,8 @@ class TestSanitizeClientErrorMessage:
     def test_should_drop_echoed_request_messages(self):
         message = (
             "litellm.BadRequestError: AnthropicException - Failed to parse tool call arguments "
-            "for tool 'write_file_content'. Received Messages=[{'role': 'user', 'content': "
+            "for tool 'write_file_content'.\n"
+            "Received Messages=[{'role': 'user', 'content': "
             "'请写[第一章]，别用 ] 这种括号，引号是 \\'这样\\''}]"
         )
 
@@ -114,9 +115,69 @@ class TestSanitizeClientErrorMessage:
         ):
             assert sanitize_client_error_message(message) == message
 
+    def test_should_drop_doc_hint_glued_behind_router_tail(self):
+        # Router 的真实拼接顺序：内容策略分支先把「配置 + 文档链接」拼上，外层再在
+        # 同一行末尾追加 ``. Received Model Group=…``。文档链接必须照样删掉。
+        message = (
+            "litellm.BadRequestError: litellm.ContentPolicyViolationError: "
+            "ContentPolicyViolationError: OpenAIException - blocked by safety policy (tid: 2)\n"
+            "model=feelfish/x. content_policy_fallback=None. "
+            "fallbacks=[{'feelfish/deepseek': ['feelfish/special/deepseek-flash']}].\n\n"
+            "Set 'content_policy_fallback' - https://docs.litellm.ai/docs/routing#fallbacks. "
+            "Received Model Group=feelfish/x\n"
+            "Available Model Group Fallbacks=['feelfish/y']\n"
+            "Error doing the fallback: litellm.BadRequestError: OpenAIException - still blocked"
+        )
+
+        sanitized = sanitize_client_error_message(message)
+
+        assert "docs.litellm.ai" not in sanitized
+        assert "fallbacks=[" not in sanitized
+        assert sanitized == (
+            "litellm.BadRequestError: litellm.ContentPolicyViolationError: OpenAIException - "
+            "blocked by safety policy (tid: 2)\n"
+            "model group: feelfish/x\n"
+            "fallback candidates: feelfish/y\n"
+            "fallback error: litellm.BadRequestError: OpenAIException - still blocked"
+        )
+
+    def test_should_keep_marker_like_text_inside_tool_arguments(self):
+        # 模型参数里出现同名子串（用户让模型写网关配置、或把报错贴进对话）时，
+        # 不能按标记处理，否则会把后面的真实原因一起吞掉。
+        for message in (
+            "litellm.BadRequestError: AnthropicException - Failed to parse tool call arguments "
+            'Arguments: {"config": "Received Messages=[1,2"}, reason: InvalidParameter: temperature',
+            "litellm.BadRequestError: AnthropicException - Failed to parse tool call arguments "
+            'Arguments: {"config": "fallbacks=[1,2]"}, reason: InvalidParameter: temperature',
+        ):
+            assert sanitize_client_error_message(message) == message
+
+    def test_should_cap_huge_request_echo(self):
+        message = (
+            "litellm.BadRequestError: OpenAIException - blocked\nReceived Messages=["
+            + "x" * 500_000
+            + "]"
+        )
+
+        sanitized = sanitize_client_error_message(message)
+
+        assert "x" * 5000 not in sanitized
+        assert len(sanitized) <= MAX_CLIENT_ERROR_MESSAGE_CHARS + len(
+            " ... [truncated]"
+        )
+
     def test_should_be_idempotent(self):
         once = sanitize_client_error_message(USER_REPORTED_MESSAGE)
         assert sanitize_client_error_message(once) == once
+
+    def test_should_be_idempotent_for_truncated_messages(self):
+        message = "x" * 1990 + " " * 20 + "y" * 400
+
+        once = sanitize_client_error_message(message)
+        twice = sanitize_client_error_message(once)
+
+        assert once == twice
+        assert once.endswith("[truncated]")
 
     def test_should_truncate_oversized_messages(self):
         message = "x" * (MAX_CLIENT_ERROR_MESSAGE_CHARS + 500)

@@ -3236,9 +3236,10 @@ class ProxyException(Exception):
     def to_dict(self) -> dict:
         """Converts the ProxyException instance to a dictionary.
 
-        ``message`` 是唯一发给调用方的错误文案：Router 追加的兜底/模型组诊断、
-        整份 fallbacks 配置与上游请求回显在这里归一化（见
-        ``litellm.proxy.error_message_sanitizer``）。异常对象与日志仍是原始异常。
+        聊天补全（流式 SSE 与非流式）的客户端错误文案都从这里写出：Router 追加的
+        兜底/模型组诊断、整份 fallbacks 配置与上游请求回显在 ``message`` 上归一化
+        （见 ``litellm.proxy.error_message_sanitizer``）。异常对象与日志仍是原始
+        异常；直接透传上游 body 的旁路（``httpx.HTTPStatusError`` 等）不经过这里。
         """
         error_dict: Dict[str, Optional[Union[str, Dict]]] = {
             "message": sanitize_client_error_message(self.message),

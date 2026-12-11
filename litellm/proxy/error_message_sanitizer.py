@@ -24,15 +24,23 @@ from typing import List, Optional
 # 客户端错误正文上限：够放主错误 + 一两条兜底事实，又不会被上游的请求回显撑爆。
 MAX_CLIENT_ERROR_MESSAGE_CHARS = 2000
 
+# 清理前先按此上限截断：正文最终只保留 2000 字符，再往后逐字符扫描（括号配平）
+# 纯属浪费——to_dict() 是同步跑在异步异常处理器里的，大回显会阻塞事件循环。
+MAX_SCAN_CHARS = 256_000
+
 _TRUNCATED_SUFFIX = " ... [truncated]"
 
 _BRACKET_PAIRS = {"[": "]", "{": "}", "(": ")"}
 
 # 上游 provider 回显的整段请求（Anthropic 兼容层常见）。
-_RECEIVED_MESSAGES_RE = re.compile(r"Received Messages\s*=\s*(?=\[)")
+# 只认行首标记：工具参数等正文里出现同名子串时不能当成标记，否则会把后面的诊断
+# 信息一起吞掉（用户完全可能让模型写网关配置或把报错贴进对话）。
+_RECEIVED_MESSAGES_RE = re.compile(r"(?m)^[ \t]*Received Messages\s*=\s*(?=\[)")
 
-# Router 追加的兜底目标（``Available Model Group Fallbacks=[...]``）。
-_FALLBACK_CANDIDATES_RE = re.compile(r"Available Model Group Fallbacks\s*=\s*")
+# Router 追加的兜底目标（``Available Model Group Fallbacks=[...]``），恒在行首。
+_FALLBACK_CANDIDATES_RE = re.compile(
+    r"(?m)^[ \t]*Available Model Group Fallbacks\s*=\s*"
+)
 
 # ``No fallback model group found for original model_group=<group>. Fallbacks=[...]``
 # （Router 直接拼在上一句后面，有时连分隔符都没有）
@@ -53,11 +61,8 @@ _ROUTER_DOC_HINT_LINE_RE = re.compile(
     r"^\s*Set '(?:content_policy_fallback|context_window_fallback)'\s*-\s*\S+\s*$"
 )
 
-# 剩下的 ``Fallbacks=[...]`` / ``fallbacks=[...]`` 配置块（括号内可能嵌套）。
-_FALLBACKS_BLOB_RES = (
-    re.compile(r"Fallbacks\s*=\s*(?=\[)"),
-    re.compile(r"fallbacks\s*=\s*(?=\[)"),
-)
+# 剩下的 ``Fallbacks=[...]`` 配置块（括号内可能嵌套）。混在正文里的同名子串不动。
+_FALLBACKS_BLOB_RE = re.compile(r"(?m)^[ \t]*Fallbacks\s*=\s*(?=\[)")
 
 _RECEIVED_MODEL_GROUP_RE = re.compile(r"\s*Received Model Group\s*=\s*(\S+)")
 _FALLBACK_ERROR_RE = re.compile(r"\s*Error doing the fallback\s*:\s*")
@@ -72,7 +77,7 @@ def sanitize_client_error_message(message: Optional[str]) -> str:
     """把网关内部错误文案归一化成客户端可读的版本（幂等）。"""
     if not message:
         return ""
-    text = str(message)
+    text = str(message)[:MAX_SCAN_CHARS]
     cleaned = _strip_router_noise(text)
     if cleaned == text:
         # 没命中任何网关噪音：原样返回，不要改写产品文案的排版。
@@ -84,10 +89,11 @@ def _strip_router_noise(text: str) -> str:
     text = _drop_balanced_blocks(text, _RECEIVED_MESSAGES_RE)
     text = _rewrite_fallback_candidates(text)
     text = _rewrite_no_fallback_notes(text)
-    text = _drop_config_paragraphs(text)
+    # 必须先拆行首标记再按行删配置：Router 会把 ``. Received Model Group=…`` 直接拼
+    # 在 ``Set '…' - https://…`` 那一行的末尾，标记留着就匹配不到整行，文档链接会漏给客户端。
     text = _label_router_markers(text)
-    for blob_re in _FALLBACKS_BLOB_RES:
-        text = _drop_balanced_blocks(text, blob_re)
+    text = _drop_config_paragraphs(text)
+    text = _drop_balanced_blocks(text, _FALLBACKS_BLOB_RE)
     return _collapse_duplicate_class_prefixes(text)
 
 
@@ -232,6 +238,12 @@ def _tidy_lines(text: str) -> str:
 
 
 def _truncate(text: str) -> str:
+    if text.endswith(_TRUNCATED_SUFFIX):
+        # 已经截断过（to_dict 可能被调用多次）：只把正文收敛回上限，不再叠加后缀。
+        body = text[: -len(_TRUNCATED_SUFFIX)].rstrip()
+        if len(body) <= MAX_CLIENT_ERROR_MESSAGE_CHARS:
+            return text
+        return body[:MAX_CLIENT_ERROR_MESSAGE_CHARS].rstrip() + _TRUNCATED_SUFFIX
     if len(text) <= MAX_CLIENT_ERROR_MESSAGE_CHARS:
         return text
     return text[:MAX_CLIENT_ERROR_MESSAGE_CHARS].rstrip() + _TRUNCATED_SUFFIX
