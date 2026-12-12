@@ -96,6 +96,14 @@ def map_finish_reason(
         return "tool_calls"
     elif finish_reason == "compaction":
         return "length"
+    # Z.ai / GLM style safety refusals: the upstream returns these words directly as
+    # finish_reason ("sensitive" for content moderation, "risky" for risk review).
+    # They must land in the OpenAI-compatible content_filter bucket — passing them
+    # through breaks Choices validation, and that failure used to surface as a
+    # generic HTTP 500 ("Error building chunks for logging/streaming usage
+    # calculation") on a stream that had already delivered content.
+    elif finish_reason in ("sensitive", "risky"):
+        return "content_filter"
     return finish_reason
 
 

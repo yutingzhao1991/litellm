@@ -1781,7 +1781,13 @@ class CustomStreamWrapper:
         model_response = self.model_response_creator()
         _finish_reason = self.received_finish_reason or self.intermittent_finish_reason
         if _finish_reason is not None:
-            model_response.choices[0].finish_reason = _finish_reason
+            # Keep every final chunk inside LiteLLM's finish_reason vocabulary:
+            # non-OpenAI provider values (Z.ai/GLM "sensitive" / "risky") must be
+            # bucketed here too, otherwise rebuilding usage from the chunks raises
+            # and turns a delivered stream into an HTTP 500.
+            model_response.choices[0].finish_reason = map_finish_reason(
+                finish_reason=_finish_reason
+            )
         else:
             model_response.choices[0].finish_reason = "stop"
 
@@ -1791,6 +1797,31 @@ class CustomStreamWrapper:
         ):  # don't overwrite for other - potential error finish reasons
             model_response.choices[0].finish_reason = "tool_calls"
         return model_response
+
+    def _build_complete_streaming_response(self) -> Optional["ModelResponse"]:
+        """Rebuild the full response from chunks for usage / caching / logging.
+
+        This runs at the very end of a stream that has already been delivered to the
+        client, so it must never fail the request: a provider finish_reason LiteLLM
+        does not know (or any other usage-accounting problem) used to raise here and
+        surface as HTTP 500 "Error building chunks for logging/streaming usage
+        calculation" even though the content had arrived. Same intent as
+        ``logging_utils._assemble_complete_response_from_streaming_chunks``.
+        """
+        try:
+            return litellm.stream_chunk_builder(
+                chunks=self.chunks,
+                messages=self.messages,
+                logging_obj=self.logging_obj,
+            )
+        except Exception as e:  # noqa: BLE001 - never break a finished stream
+            verbose_logger.warning(
+                "Unable to rebuild streaming response for usage/logging (%s: %s); "
+                "returning the stream without usage information.",
+                type(e).__name__,
+                str(e),
+            )
+            return None
 
     def __next__(self) -> "ModelResponseStream":  # noqa: PLR0915
         cache_hit = False
@@ -1883,11 +1914,7 @@ class CustomStreamWrapper:
 
         except StopIteration:
             if self.sent_last_chunk is True:
-                complete_streaming_response = litellm.stream_chunk_builder(
-                    chunks=self.chunks,
-                    messages=self.messages,
-                    logging_obj=self.logging_obj,
-                )
+                complete_streaming_response = self._build_complete_streaming_response()
 
                 response = self.model_response_creator()
                 if complete_streaming_response is not None:
@@ -2089,11 +2116,7 @@ class CustomStreamWrapper:
         except (StopAsyncIteration, StopIteration):
             if self.sent_last_chunk is True:
                 # log the final chunk with accurate streaming values
-                complete_streaming_response = litellm.stream_chunk_builder(
-                    chunks=self.chunks,
-                    messages=self.messages,
-                    logging_obj=self.logging_obj,
-                )
+                complete_streaming_response = self._build_complete_streaming_response()
 
                 response = self.model_response_creator()
                 if complete_streaming_response is not None:
@@ -2114,9 +2137,13 @@ class CustomStreamWrapper:
                     self.sent_stream_usage = True
                     return response
 
+                # When usage could not be rebuilt, log the plain response so the
+                # success handlers never receive ``None``.
+                logging_response = complete_streaming_response or response
+
                 asyncio.create_task(
                     self.logging_obj.async_success_handler(
-                        complete_streaming_response,
+                        logging_response,
                         cache_hit=cache_hit,
                         start_time=None,
                         end_time=None,
@@ -2125,7 +2152,7 @@ class CustomStreamWrapper:
 
                 executor.submit(
                     self.logging_obj.success_handler,
-                    complete_streaming_response,
+                    logging_response,
                     cache_hit=cache_hit,
                     start_time=None,
                     end_time=None,
