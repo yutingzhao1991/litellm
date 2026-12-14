@@ -690,3 +690,79 @@ def test_terminal_poll_status_releases_the_hold():
         assert client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 200
     finally:
         client.close()
+
+
+def _success_hold_deployment() -> Dict[str, Any]:
+    return _hold_deployment(
+        success_status_path="status",
+        success_status_values=["SUCCEEDED"],
+        failure_status_path="status",
+        failure_status_values=["FAILED"],
+    )
+
+
+def test_duplicate_terminal_poll_is_charged_once():
+    """A retried terminal poll must not bill the same task twice."""
+    from litellm.proxy.feelfish_passthrough.precharge import InMemoryHoldStore
+
+    store = InMemoryHoldStore()
+    store.seed_balance("sk-test", max_budget=1.0, spend=0.0)
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "cgt-2"})
+        return httpx.Response(
+            200, json={"status": "SUCCEEDED", "usage": {"text_words": 100}}
+        )
+
+    client, recorder, _http = _build_app(
+        _success_hold_deployment(), upstream, hold_store=store
+    )
+    try:
+        assert (
+            client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 200
+        )
+        assert client.get("/feelfish/doubao-tts/tasks/cgt-2").status_code == 200
+        # Same terminal state delivered twice (client retry / gateway replay).
+        assert client.get("/feelfish/doubao-tts/tasks/cgt-2").status_code == 200
+
+        charged = [record for record in recorder.records if record.cost > 0]
+        assert len(charged) == 1
+        assert charged[0].cost == pytest.approx(0.05)
+        assert charged[0].task_id == "cgt-2"
+        assert "tasks/cgt-2" in charged[0].status_subpath
+        hold = store.holds()[0]
+        assert hold.status == "settled"
+        assert hold.charged_usd == pytest.approx(0.05)
+    finally:
+        client.close()
+
+
+def test_success_without_usage_charges_the_preauthorized_estimate():
+    """A finished task whose response has no usage must not become free."""
+    from litellm.proxy.feelfish_passthrough.precharge import InMemoryHoldStore
+
+    store = InMemoryHoldStore()
+    store.seed_balance("sk-test", max_budget=1.0, spend=0.0)
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "cgt-3"})
+        return httpx.Response(200, json={"status": "SUCCEEDED"})
+
+    client, recorder, _http = _build_app(
+        _success_hold_deployment(), upstream, hold_store=store
+    )
+    try:
+        assert (
+            client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 200
+        )
+        assert client.get("/feelfish/doubao-tts/tasks/cgt-3").status_code == 200
+
+        charged = [record for record in recorder.records if record.cost > 0]
+        assert len(charged) == 1
+        # duration 6 × 0.1 = the pre-authorized amount the user consented to.
+        assert charged[0].cost == pytest.approx(0.6)
+        assert store.holds()[0].charged_usd == pytest.approx(0.6)
+    finally:
+        client.close()

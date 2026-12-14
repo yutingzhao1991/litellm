@@ -12,11 +12,31 @@ upstream N times while only one of them was affordable.
 A hold fixes that: before forwarding a billable submit, the gateway **reserves**
 the estimated cost against the key. The reservation is visible to every other
 request (the balance query subtracts active holds), so concurrent submits are
-serialized by arithmetic instead of by client goodwill. The reservation is then
-settled when the task reports back: the real charge happens through the normal
-``response_field_pricing`` path, and the hold stops counting shortly after (the
-grace window covers the ~1 minute spend-write lag). A hold that is never settled
-expires by TTL.
+serialized by arithmetic instead of by client goodwill.
+
+A hold is also the **charge ledger** for one asynchronous task. Asynchronous
+providers bill on the terminal status poll, which is issued by the *client* — if
+that client disappears (app closed, crash, network loss, cancellation) nobody
+would ever report the cost. Two things therefore live on the hold row:
+
+- ``status_subpath`` + ``last_activity_at``: where to ask about the task, and when we
+  last heard from the polling client (see ``reconcile.py``, which settles holds
+  whose client went away);
+- ``claim``: exactly one caller may turn a hold into a charge. The client's
+  terminal poll and the reconciler race on this, and a duplicated terminal poll
+  can no longer charge twice.
+
+Lifecycle::
+
+    active ──claim──> settling ──complete──> settled   (charged_usd = cost)
+       │                  │
+       │                  └──complete(0)──> settled   (terminal failure, nothing to charge)
+       ├──abandon────────> released                   (4xx/3xx: upstream never accepted)
+       └──TTL────────────> expired                    (no terminal report ever came)
+
+Only ``active`` / ``settling`` / ``settled`` count against the key's balance, and
+only until ``expires_at`` / ``released_at`` pass. ``released`` and ``expired``
+never count.
 
 Storage
 -------
@@ -38,10 +58,19 @@ import math
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Protocol, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Protocol, Tuple
 
 HOLD_TABLE = "LiteLLM_FeelfishHold"
 _logger = logging.getLogger(__name__)
+
+HOLD_ACTIVE = "active"
+HOLD_SETTLING = "settling"
+HOLD_SETTLED = "settled"
+HOLD_RELEASED = "released"
+HOLD_EXPIRED = "expired"
+
+#: Statuses that still occupy the key's balance (subject to the time bounds).
+COUNTED_STATUSES: Tuple[str, ...] = (HOLD_ACTIVE, HOLD_SETTLING, HOLD_SETTLED)
 
 
 @dataclass(frozen=True)
@@ -63,6 +92,11 @@ class HoldConfig:
     # immediately instead of waiting for the TTL.
     failure_status_path: Optional[str] = None
     failure_status_values: Tuple[str, ...] = ()
+    # Optional success marker: it lets the reconciler tell "still running" from
+    # "finished, but the response carried no usage" (the latter is charged at the
+    # pre-authorized amount instead of silently becoming free).
+    success_status_path: Optional[str] = None
+    success_status_values: Tuple[str, ...] = ()
     # Terminal HTTP statuses of a poll that mean "this task will never report
     # again" (e.g. 404 after the upstream expired the task). They release the
     # hold immediately instead of waiting for the TTL.
@@ -70,6 +104,40 @@ class HoldConfig:
     # When holds cannot be persisted (DB down / table missing), refuse the
     # request instead of pretending it is protected.
     require_hold: bool = True
+    # Upstream status subpath, rendered with ``{task_id}`` (e.g.
+    # ``/api/v1/tasks/{task_id}``) and joined with the deployment ``api_base``.
+    # Optional: when absent the first poll's subpath is remembered instead, which
+    # cannot cover "the client died before its first poll".
+    status_subpath_template: Optional[str] = None
+    # A hold is reconciled once the client has been silent for this long. Keep it
+    # above the in-client poll interval so a healthy run is never interfered with.
+    reconcile_after_seconds: int = 90
+
+    def render_status_subpath(self, *, task_id: str) -> Optional[str]:
+        """The upstream status subpath declared for this model, if any."""
+        if not self.status_subpath_template:
+            return None
+        rendered = self.status_subpath_template.replace("{task_id}", task_id).strip()
+        return rendered or None
+
+
+@dataclass(frozen=True)
+class HoldRecord:
+    """One reservation row (timestamps are epoch seconds for store portability)."""
+
+    id: str
+    token: str
+    model: str
+    amount_usd: float
+    status: str
+    created_at: float
+    expires_at: float
+    released_at: Optional[float] = None
+    task_id: Optional[str] = None
+    status_subpath: Optional[str] = None
+    last_activity_at: Optional[float] = None
+    check_count: int = 0
+    charged_usd: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -97,15 +165,43 @@ class HoldStore(Protocol):
         overdraft_allowance: float = 0.0,
     ) -> HoldDecision: ...
 
-    async def attach_task(self, *, hold_id: str, task_id: str) -> None: ...
-
-    async def release(self, *, hold_id: str) -> None: ...
-
-    async def settle(
-        self, *, token: str, task_id: str, grace_seconds: int
+    async def attach_task(
+        self, *, hold_id: str, task_id: str, status_subpath: Optional[str] = None
     ) -> None: ...
 
-    async def settle_hold(self, *, hold_id: str, grace_seconds: int) -> None: ...
+    async def note_poll(
+        self, *, token: str, task_id: str, status_subpath: Optional[str] = None
+    ) -> None: ...
+
+    async def find(self, *, token: str, task_id: str) -> Optional[HoldRecord]: ...
+
+    async def claim(
+        self, *, hold_id: str, from_statuses: Iterable[str] = (HOLD_ACTIVE,)
+    ) -> bool: ...
+
+    async def complete(
+        self,
+        *,
+        hold_id: str,
+        charged_usd: Optional[float],
+        grace_seconds: int,
+        spend_request_id: Optional[str] = None,
+        result_url: Optional[str] = None,
+    ) -> None: ...
+
+    async def abandon(self, *, hold_id: str) -> None: ...
+
+    async def expire(self, *, hold_id: str) -> None: ...
+
+    async def touch(self, *, hold_id: str) -> None: ...
+
+    async def pending(
+        self, *, stale_before: float, limit: int, max_checks: int
+    ) -> List[HoldRecord]: ...
+
+
+def _now() -> float:
+    return time.time()
 
 
 class InMemoryHoldStore:
@@ -127,13 +223,16 @@ class InMemoryHoldStore:
     ) -> None:
         self._balances[token] = (max_budget, spend)
 
+    def set_spend(self, token: str, spend: float) -> None:
+        """Test helper: pretend the real spend reached the database."""
+        max_budget, _ = self._balances.get(token, (None, 0.0))
+        self._balances[token] = (max_budget, spend)
+
     def _held(self, token: str) -> float:
-        now = time.time()
+        now = _now()
         total = 0.0
         for hold in self._holds.values():
-            # `settled` still counts during its grace window (the real spend has
-            # not necessarily reached the database yet); `released` never does.
-            if hold["token"] != token or hold["status"] not in ("active", "settled"):
+            if hold["token"] != token or hold["status"] not in COUNTED_STATUSES:
                 continue
             if hold["expires_at"] <= now:
                 continue
@@ -142,6 +241,13 @@ class InMemoryHoldStore:
                 continue
             total += hold["amount_usd"]
         return total
+
+    def holds(self) -> List[HoldRecord]:
+        """Test helper: every hold, oldest first."""
+        return [
+            _record_from_mapping(hold)
+            for hold in sorted(self._holds.values(), key=lambda item: item["created_at"])
+        ]
 
     async def reserve(
         self,
@@ -190,14 +296,21 @@ class InMemoryHoldStore:
                     reason="insufficient_credits",
                 )
             hold_id = str(uuid.uuid4())
+            created_at = _now()
             self._holds[hold_id] = {
+                "id": hold_id,
                 "token": token,
                 "model": model,
                 "amount_usd": amount_usd,
-                "status": "active",
-                "expires_at": time.time() + config.ttl_seconds,
+                "status": HOLD_ACTIVE,
+                "created_at": created_at,
+                "expires_at": created_at + config.ttl_seconds,
                 "released_at": None,
                 "task_id": None,
+                "status_subpath": None,
+                "last_activity_at": created_at,
+                "check_count": 0,
+                "charged_usd": None,
             }
             return HoldDecision(
                 allowed=True,
@@ -206,36 +319,113 @@ class InMemoryHoldStore:
                 remaining=remaining,
             )
 
-    async def attach_task(self, *, hold_id: str, task_id: str) -> None:
+    async def attach_task(
+        self, *, hold_id: str, task_id: str, status_subpath: Optional[str] = None
+    ) -> None:
+        async with self._lock:
+            hold = self._holds.get(hold_id)
+            if hold is None:
+                return
+            hold["task_id"] = task_id
+            if status_subpath:
+                hold["status_subpath"] = status_subpath
+            hold["last_activity_at"] = _now()
+
+    async def note_poll(
+        self, *, token: str, task_id: str, status_subpath: Optional[str] = None
+    ) -> None:
+        async with self._lock:
+            for hold in self._holds.values():
+                if hold["token"] != token or hold.get("task_id") != task_id:
+                    continue
+                if hold["status"] not in (HOLD_ACTIVE, HOLD_SETTLING):
+                    continue
+                if status_subpath and not hold.get("status_subpath"):
+                    hold["status_subpath"] = status_subpath
+                hold["last_activity_at"] = _now()
+
+    async def find(self, *, token: str, task_id: str) -> Optional[HoldRecord]:
+        async with self._lock:
+            for hold in self._holds.values():
+                if hold["token"] == token and hold.get("task_id") == task_id:
+                    return _record_from_mapping(hold)
+            return None
+
+    async def claim(
+        self, *, hold_id: str, from_statuses: Iterable[str] = (HOLD_ACTIVE,)
+    ) -> bool:
+        allowed = tuple(from_statuses)
+        async with self._lock:
+            hold = self._holds.get(hold_id)
+            if hold is None or hold["status"] not in allowed:
+                return False
+            hold["status"] = HOLD_SETTLING
+            hold["last_activity_at"] = _now()
+            return True
+
+    async def complete(
+        self,
+        *,
+        hold_id: str,
+        charged_usd: Optional[float],
+        grace_seconds: int,
+        spend_request_id: Optional[str] = None,
+        result_url: Optional[str] = None,
+    ) -> None:
+        async with self._lock:
+            hold = self._holds.get(hold_id)
+            if hold is None or hold["status"] not in (HOLD_ACTIVE, HOLD_SETTLING):
+                return
+            now = _now()
+            hold["status"] = HOLD_SETTLED
+            hold["charged_usd"] = charged_usd
+            hold["released_at"] = now + grace_seconds
+            hold["last_activity_at"] = now
+            if spend_request_id:
+                hold["spend_request_id"] = spend_request_id
+            if result_url:
+                hold["result_url"] = result_url
+
+    async def abandon(self, *, hold_id: str) -> None:
+        async with self._lock:
+            hold = self._holds.get(hold_id)
+            if hold is None or hold["status"] not in (HOLD_ACTIVE, HOLD_SETTLING):
+                return
+            now = _now()
+            hold["status"] = HOLD_RELEASED
+            hold["released_at"] = now
+            hold["last_activity_at"] = now
+
+    async def expire(self, *, hold_id: str) -> None:
+        async with self._lock:
+            hold = self._holds.get(hold_id)
+            if hold is None or hold["status"] not in (HOLD_ACTIVE, HOLD_SETTLING):
+                return
+            hold["status"] = HOLD_EXPIRED
+            hold["released_at"] = _now()
+
+    async def touch(self, *, hold_id: str) -> None:
         async with self._lock:
             hold = self._holds.get(hold_id)
             if hold is not None:
-                hold["task_id"] = task_id
+                hold["check_count"] = int(hold.get("check_count") or 0) + 1
+                hold["last_activity_at"] = _now()
 
-    async def release(self, *, hold_id: str) -> None:
+    async def pending(
+        self, *, stale_before: float, limit: int, max_checks: int
+    ) -> List[HoldRecord]:
         async with self._lock:
-            hold = self._holds.get(hold_id)
-            if hold is not None and hold["status"] == "active":
-                hold["status"] = "released"
-                hold["released_at"] = time.time()
-
-    async def settle_hold(self, *, hold_id: str, grace_seconds: int) -> None:
-        async with self._lock:
-            hold = self._holds.get(hold_id)
-            if hold is not None and hold["status"] == "active":
-                hold["status"] = "settled"
-                hold["released_at"] = time.time() + grace_seconds
-
-    async def settle(self, *, token: str, task_id: str, grace_seconds: int) -> None:
-        async with self._lock:
-            for hold in self._holds.values():
-                if (
-                    hold["token"] == token
-                    and hold.get("task_id") == task_id
-                    and hold["status"] == "active"
-                ):
-                    hold["status"] = "settled"
-                    hold["released_at"] = time.time() + grace_seconds
+            now = _now()
+            stale = [
+                hold
+                for hold in self._holds.values()
+                if hold["status"] == HOLD_ACTIVE
+                and hold["expires_at"] > now
+                and (hold.get("last_activity_at") or hold["created_at"]) <= stale_before
+                and int(hold.get("check_count") or 0) < max_checks
+            ]
+            stale.sort(key=lambda item: item["created_at"])
+            return [_record_from_mapping(hold) for hold in stale[:limit]]
 
 
 class DbHoldStore:
@@ -271,6 +461,13 @@ class DbHoldStore:
                     '"created_at" TIMESTAMPTZ NOT NULL DEFAULT now(), '
                     '"expires_at" TIMESTAMPTZ NOT NULL, '
                     '"released_at" TIMESTAMPTZ, '
+                    '"status_subpath" TEXT, '
+                    '"last_activity_at" TIMESTAMPTZ NOT NULL DEFAULT now(), '
+                    '"check_count" INTEGER NOT NULL DEFAULT 0, '
+                    '"charged_usd" DOUBLE PRECISION, '
+                    '"charged_at" TIMESTAMPTZ, '
+                    '"spend_request_id" TEXT, '
+                    '"result_url" TEXT, '
                     'UNIQUE ("token", "task_id")'
                     ")"
                 )
@@ -281,12 +478,27 @@ class DbHoldStore:
                 if not await self._table_exists():
                     raise
                 _logger.debug("feelfish: hold table created by another worker: %s", exc)
+            # Columns added after the first deployments: reconciliation needs to
+            # remember where the task can be asked about, and which charge landed.
+            for column, ddl in _ADDED_COLUMNS:
+                try:
+                    await db.execute_raw(
+                        f'ALTER TABLE "{HOLD_TABLE}" ADD COLUMN IF NOT EXISTS {ddl}'
+                    )
+                except Exception as exc:  # concurrent ALTER: harmless
+                    _logger.debug(
+                        "feelfish: hold column %s already present: %s", column, exc
+                    )
             try:
                 await db.execute_raw(
                     f'CREATE INDEX IF NOT EXISTS "idx_feelfish_hold_token" '
                     f'ON "{HOLD_TABLE}" ("token", "status")'
                 )
-            except Exception as exc:  # concurrent create: harmless, the index exists
+                await db.execute_raw(
+                    f'CREATE INDEX IF NOT EXISTS "idx_feelfish_hold_pending" '
+                    f'ON "{HOLD_TABLE}" ("status", "last_activity_at")'
+                )
+            except Exception as exc:  # concurrent create: harmless
                 _logger.debug("feelfish: hold index creation skipped: %s", exc)
             self._schema_ready = True
 
@@ -358,10 +570,11 @@ class DbHoldStore:
                 )
             held_rows = await tx.query_raw(
                 f'SELECT COALESCE(SUM("amount_usd"), 0) AS "held" FROM "{HOLD_TABLE}" '
-                "WHERE \"token\" = $1 AND \"status\" IN ('active', 'settled') "
+                'WHERE "token" = $1 AND "status" = ANY($2::text[]) '
                 'AND "expires_at" > now() '
                 'AND ("released_at" IS NULL OR "released_at" > now())',
                 token,
+                list(COUNTED_STATUSES),
             )
             held = _optional_float(held_rows[0].get("held")) if held_rows else 0.0
             remaining = max_budget - spend - (held or 0.0)
@@ -392,39 +605,170 @@ class DbHoldStore:
             remaining=remaining,
         )
 
-    async def attach_task(self, *, hold_id: str, task_id: str) -> None:
+    async def attach_task(
+        self, *, hold_id: str, task_id: str, status_subpath: Optional[str] = None
+    ) -> None:
         await self._prisma.db.execute_raw(
-            f'UPDATE "{HOLD_TABLE}" SET "task_id" = $2 '
+            f'UPDATE "{HOLD_TABLE}" SET "task_id" = $2, '
+            '"status_subpath" = COALESCE("status_subpath", $3), '
+            '"last_activity_at" = now() '
             'WHERE "id" = $1 AND "status" = \'active\'',
             hold_id,
             task_id,
+            status_subpath,
         )
 
-    async def release(self, *, hold_id: str) -> None:
+    async def note_poll(
+        self, *, token: str, task_id: str, status_subpath: Optional[str] = None
+    ) -> None:
         await self._prisma.db.execute_raw(
-            f'UPDATE "{HOLD_TABLE}" SET "status" = \'released\', "released_at" = now() '
-            'WHERE "id" = $1 AND "status" = \'active\'',
-            hold_id,
-        )
-
-    async def settle_hold(self, *, hold_id: str, grace_seconds: int) -> None:
-        await self._prisma.db.execute_raw(
-            f'UPDATE "{HOLD_TABLE}" SET "status" = \'settled\', '
-            '"released_at" = now() + make_interval(secs => $2) '
-            'WHERE "id" = $1 AND "status" = \'active\'',
-            hold_id,
-            float(grace_seconds),
-        )
-
-    async def settle(self, *, token: str, task_id: str, grace_seconds: int) -> None:
-        await self._prisma.db.execute_raw(
-            f'UPDATE "{HOLD_TABLE}" SET "status" = \'settled\', '
-            '"released_at" = now() + make_interval(secs => $3) '
-            'WHERE "token" = $1 AND "task_id" = $2 AND "status" = \'active\'',
+            f'UPDATE "{HOLD_TABLE}" SET '
+            '"status_subpath" = COALESCE("status_subpath", $3), '
+            '"last_activity_at" = now() '
+            'WHERE "token" = $1 AND "task_id" = $2 '
+            'AND "status" IN (\'active\', \'settling\')',
             token,
             task_id,
-            float(grace_seconds),
+            status_subpath,
         )
+
+    async def find(self, *, token: str, task_id: str) -> Optional[HoldRecord]:
+        rows = await self._prisma.db.query_raw(
+            f'SELECT * FROM "{HOLD_TABLE}" WHERE "token" = $1 AND "task_id" = $2 '
+            "ORDER BY \"created_at\" DESC LIMIT 1",
+            token,
+            task_id,
+        )
+        if not rows:
+            return None
+        return _record_from_mapping(rows[0])
+
+    async def claim(
+        self, *, hold_id: str, from_statuses: Iterable[str] = (HOLD_ACTIVE,)
+    ) -> bool:
+        rows = await self._prisma.db.query_raw(
+            f'UPDATE "{HOLD_TABLE}" SET "status" = \'settling\', '
+            '"last_activity_at" = now() '
+            'WHERE "id" = $1 AND "status" = ANY($2::text[]) AND "expires_at" > now() '
+            'RETURNING "id"',
+            hold_id,
+            list(from_statuses),
+        )
+        return bool(rows)
+
+    async def complete(
+        self,
+        *,
+        hold_id: str,
+        charged_usd: Optional[float],
+        grace_seconds: int,
+        spend_request_id: Optional[str] = None,
+        result_url: Optional[str] = None,
+    ) -> None:
+        await self._prisma.db.execute_raw(
+            f'UPDATE "{HOLD_TABLE}" SET "status" = \'settled\', '
+            '"charged_usd" = $2, '
+            '"charged_at" = CASE WHEN $2 > 0 THEN now() ELSE "charged_at" END, '
+            '"released_at" = now() + make_interval(secs => $3), '
+            '"spend_request_id" = COALESCE($4, "spend_request_id"), '
+            '"result_url" = COALESCE($5, "result_url"), '
+            '"last_activity_at" = now() '
+            'WHERE "id" = $1 AND "status" IN (\'active\', \'settling\')',
+            hold_id,
+            charged_usd,
+            float(grace_seconds),
+            spend_request_id,
+            result_url,
+        )
+
+    async def abandon(self, *, hold_id: str) -> None:
+        await self._prisma.db.execute_raw(
+            f'UPDATE "{HOLD_TABLE}" SET "status" = \'released\', "released_at" = now(), '
+            '"last_activity_at" = now() '
+            'WHERE "id" = $1 AND "status" IN (\'active\', \'settling\')',
+            hold_id,
+        )
+
+    async def expire(self, *, hold_id: str) -> None:
+        await self._prisma.db.execute_raw(
+            f'UPDATE "{HOLD_TABLE}" SET "status" = \'expired\', "released_at" = now() '
+            'WHERE "id" = $1 AND "status" IN (\'active\', \'settling\')',
+            hold_id,
+        )
+
+    async def touch(self, *, hold_id: str) -> None:
+        await self._prisma.db.execute_raw(
+            f'UPDATE "{HOLD_TABLE}" SET "check_count" = "check_count" + 1, '
+            '"last_activity_at" = now() WHERE "id" = $1',
+            hold_id,
+        )
+
+    async def pending(
+        self, *, stale_before: float, limit: int, max_checks: int
+    ) -> List[HoldRecord]:
+        await self._ensure_schema()
+        age_seconds = max(0.0, _now() - stale_before)
+        rows = await self._prisma.db.query_raw(
+            f'SELECT * FROM "{HOLD_TABLE}" '
+            'WHERE "status" = \'active\' '
+            'AND "expires_at" > now() '
+            'AND "last_activity_at" <= now() - make_interval(secs => $1) '
+            'AND "check_count" < $2 '
+            'ORDER BY "created_at" LIMIT $3',
+            float(age_seconds),
+            int(max_checks),
+            int(limit),
+        )
+        return [_record_from_mapping(row) for row in rows or []]
+
+
+#: Columns added after the table first shipped (idempotent, additive only).
+_ADDED_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("status_subpath", '"status_subpath" TEXT'),
+    ("last_activity_at", '"last_activity_at" TIMESTAMPTZ NOT NULL DEFAULT now()'),
+    ("check_count", '"check_count" INTEGER NOT NULL DEFAULT 0'),
+    ("charged_usd", '"charged_usd" DOUBLE PRECISION'),
+    ("charged_at", '"charged_at" TIMESTAMPTZ'),
+    ("spend_request_id", '"spend_request_id" TEXT'),
+    ("result_url", '"result_url" TEXT'),
+)
+
+
+def _record_from_mapping(row: Dict[str, Any]) -> HoldRecord:
+    return HoldRecord(
+        id=str(row.get("id")),
+        token=str(row.get("token")),
+        model=str(row.get("model") or ""),
+        amount_usd=float(row.get("amount_usd") or 0.0),
+        status=str(row.get("status") or ""),
+        created_at=_epoch(row.get("created_at")),
+        expires_at=_epoch(row.get("expires_at")),
+        released_at=_optional_epoch(row.get("released_at")),
+        task_id=row.get("task_id"),
+        status_subpath=row.get("status_subpath"),
+        last_activity_at=_optional_epoch(row.get("last_activity_at")),
+        check_count=int(row.get("check_count") or 0),
+        charged_usd=_optional_float(row.get("charged_usd")),
+    )
+
+
+def _epoch(value: Any) -> float:
+    optional = _optional_epoch(value)
+    return optional if optional is not None else 0.0
+
+
+def _optional_epoch(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    timestamp = getattr(value, "timestamp", None)
+    if callable(timestamp):
+        try:
+            return float(timestamp())
+        except Exception:
+            return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    return None
 
 
 def _optional_float(value: Any) -> Optional[float]:
@@ -437,6 +781,27 @@ def _optional_float(value: Any) -> Optional[float]:
     if not math.isfinite(number):
         return None
     return number
+
+
+def is_terminal_status(
+    payload: Any, path: Optional[str], values: Tuple[str, ...]
+) -> bool:
+    """
+    Whether ``payload`` carries one of the configured terminal status markers.
+
+    Used for both directions: a *failure* marker releases the hold immediately,
+    a *success* marker tells reconciliation "finished" (and lets the charge fall
+    back to the pre-authorized amount when the response has no usage).
+    """
+    if not path or not values:
+        return False
+    from .field_path import lookup
+
+    value = lookup(payload, path)
+    if value is None:
+        return False
+    text = str(value).strip().lower()
+    return text in {item.strip().lower() for item in values}
 
 
 def extract_task_id(payload: Any, path: str) -> Optional[str]:
@@ -455,10 +820,17 @@ def extract_task_id(payload: Any, path: str) -> Optional[str]:
 
 
 __all__ = [
+    "COUNTED_STATUSES",
     "DbHoldStore",
+    "HOLD_ACTIVE",
+    "HOLD_EXPIRED",
+    "HOLD_RELEASED",
+    "HOLD_SETTLED",
+    "HOLD_SETTLING",
     "HOLD_TABLE",
     "HoldConfig",
     "HoldDecision",
+    "HoldRecord",
     "HoldStore",
     "InMemoryHoldStore",
     "extract_task_id",

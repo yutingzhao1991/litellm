@@ -17,12 +17,11 @@ Why a dedicated route family instead of ``general_settings.pass_through_endpoint
 
 import asyncio
 import json
-import re
 import traceback
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence
 
 import httpx
 from fastapi import APIRouter, Depends, Request, Response
@@ -38,36 +37,37 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
 from litellm.types.llms.custom_http import httpxSpecialProvider
 
 from .billing import BillingContext, BillingResult, evaluate_billing
-from .config import (
-    RESPONSE_FIELD_PRICING_KEY,
-    BillingConfig,
-    PassthroughConfig,
-    UpstreamAuth,
-    cost_map_field_pricing,
-    parse_billing_config,
-    resolve_field_pricing,
+from .config import BillingConfig, PassthroughConfig
+from .deployment import (
+    poll_task_id_from_path,
+    resolve_auth,
+    resolve_billing_config,
+    resolve_feelfish_deployment,
     resolve_passthrough_config,
+    resolve_upstream_connection,
 )
 from .preauthorize import (
     PreauthorizeConfig,
     estimate_request_cost,
     evaluate_preauthorize,
 )
+from .reconcile import HoldReconciler
 from .precharge import (
+    HOLD_ACTIVE,
     DbHoldStore,
     HoldConfig,
     HoldDecision,
     extract_task_id,
+    is_terminal_status,
 )
 from .spend import (
-    FEELFISH_PROVIDER,
     PASS_THROUGH_CALL_TYPE,
     SpendRecord,
     SpendRecorder,
     record_feelfish_failure,
     record_feelfish_spend,
 )
-from .field_path import lookup, parse_json_lines
+from .field_path import parse_json_lines
 from .upstream import (
     IncomingBody,
     build_upstream_request,
@@ -163,12 +163,12 @@ async def handle_feelfish_request(
     call_id = str(uuid.uuid4())
     start_time = datetime.now()
 
-    deployment = await _resolve_feelfish_deployment(deps.llm_router, model_name)
+    deployment = await resolve_feelfish_deployment(deps.llm_router, model_name)
     litellm_params: Dict[str, Any] = deployment.get("litellm_params") or {}
-    billing_config = _resolve_billing_config(deployment, deps.llm_router, model_name)
-    passthrough_config = _resolve_passthrough_config(deployment, model_name)
-    auth = _resolve_auth(litellm_params, model_name)
-    api_base, api_key = _resolve_upstream_connection(deployment, deps.llm_router)
+    billing_config = resolve_billing_config(deployment, deps.llm_router, model_name)
+    passthrough_config = resolve_passthrough_config(deployment, model_name)
+    auth = resolve_auth(litellm_params, model_name)
+    api_base, api_key = resolve_upstream_connection(deployment, deps.llm_router)
 
     body = await parse_incoming_body(request, passthrough_config)
 
@@ -205,6 +205,7 @@ async def handle_feelfish_request(
     if preauthorize_model is not None:
         core_preauthorize = preauthorize_model.to_preauthorize_config()
         if hold_config is not None:
+            await ensure_hold_reconciler(deps)
             # Resolved for every method: the poll is where a hold gets settled,
             # so it needs the same store as the submit.
             hold_store = await _resolve_hold_store(deps)
@@ -307,10 +308,19 @@ async def handle_feelfish_request(
         # grace window and let the real spend take over.
         if hold_store is not None and hold_decision is not None and hold_decision.hold_id:
             try:
-                await hold_store.settle_hold(
-                    hold_id=hold_decision.hold_id,
-                    grace_seconds=hold_config.settle_grace_seconds if hold_config else 0,
-                )
+                # The cost of this stream is recorded by the stream's own logging
+                # path, so closing the hold is all that is left: claim it (so the
+                # reconciler leaves this task alone) and settle it without a charge.
+                if await hold_store.claim(
+                    hold_id=hold_decision.hold_id, from_statuses=(HOLD_ACTIVE,)
+                ):
+                    await hold_store.complete(
+                        hold_id=hold_decision.hold_id,
+                        charged_usd=None,
+                        grace_seconds=(
+                            hold_config.settle_grace_seconds if hold_config else 0
+                        ),
+                    )
             except Exception as exc:
                 verbose_proxy_logger.warning("feelfish: hold settle failed: %s", exc)
         return _streaming_response(
@@ -330,6 +340,7 @@ async def handle_feelfish_request(
         upstream_response=upstream_response,
         body=body,
         model_name=model_name,
+        subpath=subpath,
         billing_config=billing_config,
         call_id=call_id,
         start_time=start_time,
@@ -352,6 +363,7 @@ async def _buffered_response(
     upstream_response: httpx.Response,
     body: IncomingBody,
     model_name: str,
+    subpath: str,
     billing_config: BillingConfig,
     call_id: str,
     start_time: datetime,
@@ -394,18 +406,42 @@ async def _buffered_response(
             # (single-line JSON, NDJSON bodies the upstream did not stream, ...).
             response_text=_decode_text_content(content, upstream_response),
         )
-        await _record_spend(
-            deps.spend_recorder,
+        charge = await _plan_charge(
             request=request,
-            model_name=model_name,
-            billing=billing,
-            billing_config=billing_config,
-            body=body,
-            response=upstream_response,
-            stream=False,
-            call_id=call_id,
-            start_time=start_time,
+            hold_config=hold_config,
+            hold_store=hold_store,
+            hold_decision=hold_decision,
             user_api_key_dict=user_api_key_dict,
+            billing=billing,
+            payload=response_payload,
+        )
+        if charge.skip_spend:
+            # A duplicated terminal poll, a retried status request, or the
+            # reconciler already wrote this task's cost. Charging again would
+            # double-bill one upstream generation.
+            verbose_proxy_logger.info(
+                "feelfish: task %s already charged; skipping duplicate terminal poll",
+                charge.task_id,
+            )
+        else:
+            await _record_spend(
+                deps.spend_recorder,
+                request=request,
+                model_name=model_name,
+                billing=billing,
+                billing_config=billing_config,
+                body=body,
+                response=upstream_response,
+                stream=False,
+                call_id=call_id,
+                start_time=start_time,
+                user_api_key_dict=user_api_key_dict,
+                cost=charge.cost,
+                task_id=charge.task_id,
+                status_subpath=subpath if charge.task_id else "",
+            )
+        await _complete_charge(
+            charge, hold_config=hold_config, hold_store=hold_store
         )
     else:
         await _report_upstream_error(
@@ -416,7 +452,7 @@ async def _buffered_response(
             call_id=call_id,
             start_time=start_time,
         )
-    await _settle_hold_after_response(
+    await _sync_hold_ledger(
         request=request,
         model_name=model_name,
         hold_config=hold_config,
@@ -424,8 +460,8 @@ async def _buffered_response(
         hold_decision=hold_decision,
         user_api_key_dict=user_api_key_dict,
         payload=response_payload,
-        cost=billing.cost if billing is not None else None,
         upstream_status=upstream_response.status_code,
+        status_subpath=subpath,
     )
     await _close_upstream_response(upstream_response)
 
@@ -654,187 +690,6 @@ async def _run_pre_call_hooks(
 
 
 # --------------------------------------------------------------------------- #
-# Deployment / config resolution
-# --------------------------------------------------------------------------- #
-
-
-async def _resolve_feelfish_deployment(llm_router: Any, model_name: str) -> Dict[str, Any]:
-    if not model_name:
-        raise _invalid_request("A feelfish model name is required in the path", "model")
-    if llm_router is None:
-        raise ProxyException(
-            message="LLM router is not configured on this proxy",
-            type="feelfish_config_error",
-            param=None,
-            code=500,
-        )
-    try:
-        deployment = await llm_router.async_get_available_deployment_for_pass_through(
-            model=model_name, request_kwargs={}
-        )
-    except Exception as exc:
-        raise _invalid_request(
-            f"Model '{model_name}' is not available for pass-through: {exc}", "model"
-        ) from exc
-
-    if not deployment:
-        raise _invalid_request(
-            f"Model '{model_name}' is not configured for pass-through", "model"
-        )
-
-    litellm_params: Dict[str, Any] = deployment.get("litellm_params") or {}
-    if litellm_params.get("custom_llm_provider") != FEELFISH_PROVIDER:
-        raise _invalid_request(
-            f"Model '{model_name}' is not a {FEELFISH_PROVIDER} pass-through model",
-            "model",
-        )
-    return deployment
-
-
-def _resolve_billing_config(
-    deployment: Dict[str, Any], llm_router: Any, model_name: str
-) -> BillingConfig:
-    raw = resolve_field_pricing(deployment)
-    if raw is None:
-        raw = _merged_model_info(deployment, llm_router).get(RESPONSE_FIELD_PRICING_KEY)
-    if raw is None:
-        raw = cost_map_field_pricing((deployment.get("litellm_params") or {}).get("model"))
-    try:
-        return parse_billing_config(raw)
-    except ValueError as exc:
-        raise ProxyException(
-            message=f"Model '{model_name}' has invalid response_field_pricing: {exc}",
-            type="feelfish_config_error",
-            param=None,
-            code=500,
-        ) from exc
-
-
-def _resolve_passthrough_config(
-    deployment: Dict[str, Any], model_name: str
-) -> PassthroughConfig:
-    try:
-        return resolve_passthrough_config(deployment)
-    except ValueError as exc:
-        raise ProxyException(
-            message=f"Model '{model_name}' has invalid passthrough config: {exc}",
-            type="feelfish_config_error",
-            param=None,
-            code=500,
-        ) from exc
-
-
-def _resolve_auth(litellm_params: Dict[str, Any], model_name: str) -> UpstreamAuth:
-    try:
-        return UpstreamAuth.parse(litellm_params.get("auth_style"))
-    except ValueError as exc:
-        raise ProxyException(
-            message=f"Model '{model_name}' has invalid auth_style: {exc}",
-            type="feelfish_config_error",
-            param=None,
-            code=500,
-        ) from exc
-
-
-def _resolve_upstream_connection(
-    deployment: Dict[str, Any], llm_router: Any
-) -> Tuple[Optional[str], Optional[str]]:
-    """
-    Resolve the upstream ``api_base`` and credential for a deployment.
-
-    Besides a literal ``api_key``/``api_base``, deployments may reference a named
-    credential (``litellm_credential_name``); the router resolves those, so ask it
-    before giving up.
-    """
-    litellm_params: Dict[str, Any] = deployment.get("litellm_params") or {}
-    api_base = litellm_params.get("api_base")
-    api_key = _resolve_api_key(litellm_params)
-
-    if api_base and api_key:
-        return str(api_base), api_key
-
-    model_id = (deployment.get("model_info") or {}).get("id")
-    if llm_router is None or not model_id:
-        return (str(api_base) if api_base else None), api_key
-
-    # `get_deployment_credentials_with_provider` also resolves
-    # `litellm_credential_name`; plain `get_deployment_credentials` does not.
-    resolver = getattr(
-        llm_router, "get_deployment_credentials_with_provider", None
-    ) or getattr(llm_router, "get_deployment_credentials", None)
-    credentials: Dict[str, Any] = {}
-    if resolver is not None:
-        try:
-            credentials = resolver(model_id=model_id) or {}
-        except Exception as exc:  # pragma: no cover - lookup is best effort
-            verbose_proxy_logger.debug("feelfish: credential lookup failed: %s", exc)
-            credentials = {}
-
-    resolved_api_base = api_base or credentials.get("api_base")
-    resolved_api_key = api_key or credentials.get("api_key")
-    if isinstance(resolved_api_key, str) and resolved_api_key.startswith("os.environ/"):
-        resolved_api_key = _resolve_api_key({"api_key": resolved_api_key})
-
-    credential_name = litellm_params.get("litellm_credential_name")
-    if credential_name and not resolved_api_key:
-        # Fail closed: an unauthenticated request upstream would be a silent
-        # misconfiguration (and usually an upstream 401).
-        raise ProxyException(
-            message=(
-                f"Credential '{credential_name}' could not be resolved for this "
-                "feelfish deployment"
-            ),
-            type="feelfish_config_error",
-            param=None,
-            code=500,
-        )
-
-    return (
-        str(resolved_api_base) if resolved_api_base else None,
-        str(resolved_api_key) if resolved_api_key else None,
-    )
-
-
-def _resolve_api_key(litellm_params: Dict[str, Any]) -> Optional[str]:
-    raw = litellm_params.get("api_key")
-    if raw is None:
-        return None
-    value = str(raw)
-    if value.startswith("os.environ/"):
-        from litellm.secret_managers.main import get_secret_str
-
-        return get_secret_str(value.replace("os.environ/", "", 1))
-    return value
-
-
-def _merged_model_info(deployment: Dict[str, Any], llm_router: Any) -> Dict[str, Any]:
-    """
-    Deployment model info merged with the model cost map entry.
-
-    Deployment values win (the engine treats ``response_field_pricing`` as a
-    whole-block override); the cost map only fills gaps.
-    """
-    model_info = dict(deployment.get("model_info") or {})
-    litellm_params: Dict[str, Any] = deployment.get("litellm_params") or {}
-    model_id = model_info.get("id")
-    model_name = litellm_params.get("model")
-    if llm_router is not None and model_id and model_name:
-        try:
-            merged = llm_router.get_deployment_model_info(
-                model_id=model_id, model_name=model_name
-            )
-        except Exception as exc:  # pragma: no cover - router lookup is best effort
-            verbose_proxy_logger.debug("feelfish: model info merge failed: %s", exc)
-            merged = None
-        if merged:
-            return {
-                **merged,
-                **{key: value for key, value in model_info.items() if value is not None},
-            }
-    return model_info
-
-
-# --------------------------------------------------------------------------- #
 # Billing helpers
 # --------------------------------------------------------------------------- #
 
@@ -888,6 +743,9 @@ async def _record_spend(
     start_time: datetime,
     user_api_key_dict: Any,
     extra_breakdown: Optional[Dict[str, Any]] = None,
+    cost: Optional[float] = None,
+    task_id: Optional[str] = None,
+    status_subpath: str = "",
 ) -> None:
     """
     Write the cost for a buffered request.
@@ -909,6 +767,9 @@ async def _record_spend(
         start_time=start_time,
         user_api_key_dict=user_api_key_dict,
         extra_breakdown=extra_breakdown,
+        cost=cost,
+        task_id=task_id,
+        status_subpath=status_subpath,
     )
     try:
         await recorder(record)
@@ -952,10 +813,13 @@ def _build_spend_record(
     start_time: datetime,
     user_api_key_dict: Any,
     extra_breakdown: Optional[Dict[str, Any]] = None,
+    cost: Optional[float] = None,
+    task_id: Optional[str] = None,
+    status_subpath: str = "",
 ) -> SpendRecord:
     return SpendRecord(
         model=model_name,
-        cost=billing.cost,
+        cost=billing.cost if cost is None else cost,
         billing=billing,
         request=request,
         user_api_key_dict=user_api_key_dict,
@@ -966,6 +830,8 @@ def _build_spend_record(
         start_time=start_time,
         end_time=datetime.now(),
         extra_breakdown=extra_breakdown or {},
+        task_id=task_id,
+        status_subpath=status_subpath,
     )
 
 
@@ -1173,6 +1039,43 @@ _HOLD_STORE: Optional[Any] = None
 _HOLD_STORE_LOCK = asyncio.Lock()
 
 
+_RECONCILER: Optional[HoldReconciler] = None
+_RECONCILER_LOCK = asyncio.Lock()
+
+
+async def ensure_hold_reconciler(deps: FeelfishDeps) -> Optional[HoldReconciler]:
+    """
+    Start the background reconciler once (idempotent).
+
+    Started from the request path on purpose: it needs the proxy's event loop and
+    database, which are both ready by then, and holds only exist because some
+    request created one. A deployment that never receives a hold-enabled request
+    has nothing to reconcile.
+    """
+    global _RECONCILER
+    if _RECONCILER is not None:
+        return _RECONCILER
+    async with _RECONCILER_LOCK:
+        if _RECONCILER is not None:
+            return _RECONCILER
+        store = await _resolve_hold_store(deps)
+        if store is None:
+            return None
+        _RECONCILER = HoldReconciler(
+            store=store,
+            llm_router=deps.llm_router,
+            http_client=deps.http_client,
+        )
+        _RECONCILER.start()
+        verbose_proxy_logger.info("feelfish: hold reconciler started")
+        return _RECONCILER
+
+
+def get_hold_reconciler() -> Optional[HoldReconciler]:
+    """The running reconciler (tests/ops); ``None`` before the first request."""
+    return _RECONCILER
+
+
 async def _resolve_hold_store(deps: FeelfishDeps) -> Optional[Any]:
     """
     The hold backend: injected (tests) or the production DB store.
@@ -1320,14 +1223,7 @@ async def _release_hold(store: Optional[Any], decision: Optional[HoldDecision]) 
 
 
 def _poll_task_id(request: Request, config: HoldConfig) -> Optional[str]:
-    try:
-        match = re.search(config.poll_task_id_regex, request.url.path)
-    except re.error:
-        return None
-    if match is None:
-        return None
-    value = match.groupdict().get("task_id")
-    return value.strip() if isinstance(value, str) and value.strip() else None
+    return poll_task_id_from_path(request.url.path, config)
 
 
 def _definitely_not_forwarded(exc: BaseException) -> bool:
@@ -1351,17 +1247,117 @@ def _definitely_not_forwarded(exc: BaseException) -> bool:
     )
 
 
-def _is_terminal_failure(payload: Any, config: HoldConfig) -> bool:
-    if not config.failure_status_path or not config.failure_status_values:
-        return False
-    value = lookup(payload, config.failure_status_path)
-    if value is None:
-        return False
-    text = str(value).strip().lower()
-    return text in {item.strip().lower() for item in config.failure_status_values}
+@dataclass
+class ChargePlan:
+    """
+    How one response should be billed against the hold ledger.
+
+    Asynchronous providers charge on the terminal status poll, and the ledger row
+    is what makes that charge happen exactly once (a duplicated terminal poll, a
+    gateway retry, and the reconciliation worker all race on it).
+    """
+
+    #: Final cost to record (``None`` when nothing is billable).
+    cost: Optional[float] = None
+    #: Upstream task id, when this response belongs to one.
+    task_id: Optional[str] = None
+    #: The hold this response claimed: the charge must be closed against it.
+    hold_id: Optional[str] = None
+    #: A ledger row governs this response, but the charge already happened.
+    skip_spend: bool = False
 
 
-async def _settle_hold_after_response(
+async def _plan_charge(
+    *,
+    request: Request,
+    hold_config: Optional[HoldConfig],
+    hold_store: Optional[Any],
+    hold_decision: Optional[HoldDecision],
+    user_api_key_dict: Any,
+    billing: BillingResult,
+    payload: Any,
+) -> ChargePlan:
+    """
+    Decide whether this response may be charged, and claim the hold when it may.
+
+    Without a hold ledger this is a pure pass-through (``cost`` only). With one:
+
+    - a finished task whose response carries no usage is charged at the
+      pre-authorized amount — that is the number the user consented to, and the
+      alternative is silently giving a finished generation away;
+    - the claim must succeed before the cost is recorded, so a second observer of
+      the same task cannot bill it twice.
+    """
+    cost = billing.cost
+    if hold_config is None or hold_store is None:
+        return ChargePlan(cost=cost)
+
+    token = getattr(user_api_key_dict, "token", None)
+    if not isinstance(token, str) or not token.strip():
+        return ChargePlan(cost=cost)
+
+    task_id = _poll_task_id(request, hold_config) if hold_decision is None else None
+    hold_id = hold_decision.hold_id if hold_decision is not None else None
+    hold = None
+    if hold_id is None and task_id:
+        succeeded_without_usage = is_terminal_status(
+            payload, hold_config.success_status_path, hold_config.success_status_values
+        )
+        if cost <= 0 and not succeeded_without_usage:
+            # An ordinary "still running" poll: nothing to charge, nothing to look up.
+            return ChargePlan(cost=cost, task_id=task_id)
+        hold = await _find_hold(hold_store, token=token, task_id=task_id)
+        if hold is None:
+            # No ledger row (pre-hold deployment, or purged after its TTL): keep the
+            # historical behaviour and bill the response normally.
+            return ChargePlan(cost=cost, task_id=task_id)
+        hold_id = hold.id
+        if cost <= 0 and succeeded_without_usage and hold.amount_usd > 0:
+            cost = hold.amount_usd
+            verbose_proxy_logger.warning(
+                "feelfish: task %s finished without usage; charging the pre-authorized "
+                "estimate %.6f (billing_missing=%s)",
+                task_id,
+                cost,
+                billing.missing_required,
+            )
+
+    if cost <= 0 or hold_id is None:
+        return ChargePlan(cost=cost, task_id=task_id)
+
+    claimed = await hold_store.claim(hold_id=hold_id, from_statuses=(HOLD_ACTIVE,))
+    if not claimed:
+        return ChargePlan(cost=cost, task_id=task_id, skip_spend=True)
+    return ChargePlan(cost=cost, task_id=task_id, hold_id=hold_id)
+
+
+async def _complete_charge(
+    charge: ChargePlan,
+    *,
+    hold_config: Optional[HoldConfig],
+    hold_store: Optional[Any],
+) -> None:
+    """Close the claimed hold after the cost was written."""
+    if charge.hold_id is None or hold_store is None:
+        return
+    try:
+        await hold_store.complete(
+            hold_id=charge.hold_id,
+            charged_usd=charge.cost,
+            grace_seconds=hold_config.settle_grace_seconds if hold_config else 0,
+        )
+    except Exception as exc:
+        # The charge is already recorded; the row stays in `settling`, which stops
+        # counting by itself. Never retry the charge here: a second write would
+        # bill the same task twice.
+        verbose_proxy_logger.error(
+            "feelfish: hold %s settled charge could not be closed: %s",
+            charge.hold_id,
+            exc,
+        )
+
+
+async def _sync_hold_ledger(
     *,
     request: Request,
     model_name: str,
@@ -1370,59 +1366,29 @@ async def _settle_hold_after_response(
     hold_decision: Optional[HoldDecision],
     user_api_key_dict: Any,
     payload: Any,
-    cost: Optional[float],
     upstream_status: int,
+    status_subpath: str,
 ) -> None:
     """
-    Keep the ledger in sync with what actually happened.
+    Keep the reservation ledger in sync with what this response means.
 
     - submit: attach the upstream task id (the poll's only correlation key);
-    - poll: release on success (cost > 0) or on a terminal failure marker;
+    - poll: record liveness (the reconciler uses it) and release on a terminal
+      failure / 404 / 410;
     - anything else: leave the hold; it expires by TTL.
     """
     if hold_config is None or hold_store is None:
         return
 
     if hold_decision is not None:
-        if upstream_status >= 500:
-            # The upstream may have accepted the task and failed afterwards:
-            # keep the money reserved until the TTL rather than release it.
-            verbose_proxy_logger.warning(
-                "feelfish: submit answered %s model=%s; hold kept until TTL",
-                upstream_status,
-                model_name,
-            )
-            return
-        if upstream_status >= 300:
-            # 4xx/3xx: not accepted, no charge will follow.
-            await _release_hold(hold_store, hold_decision)
-            return
-        if not hold_decision.hold_id:
-            return
-        task_id = extract_task_id(payload, hold_config.submit_task_id_path)
-        if not task_id:
-            # The task may exist upstream: keeping the hold is the safe side
-            # (it expires by itself). Releasing here would reopen the hole.
-            verbose_proxy_logger.warning(
-                "feelfish: no task id in submit response model=%s; hold kept until TTL",
-                model_name,
-            )
-            return
-        for attempt in range(2):
-            try:
-                await hold_store.attach_task(
-                    hold_id=hold_decision.hold_id, task_id=task_id
-                )
-                break
-            except Exception as exc:
-                if attempt == 1:
-                    # The task exists upstream and cannot be correlated: the
-                    # hold will sit until its TTL. Loud on purpose.
-                    verbose_proxy_logger.error(
-                        "feelfish: hold attach failed twice (task=%s): %s", task_id, exc
-                    )
-                else:
-                    await asyncio.sleep(0.05)
+        await _attach_submit_hold(
+            model_name=model_name,
+            hold_config=hold_config,
+            hold_store=hold_store,
+            hold_decision=hold_decision,
+            payload=payload,
+            upstream_status=upstream_status,
+        )
         return
 
     token = getattr(user_api_key_dict, "token", None)
@@ -1431,20 +1397,90 @@ async def _settle_hold_after_response(
     task_id = _poll_task_id(request, hold_config)
     if not task_id:
         return
+
+    if upstream_status in set(hold_config.terminal_http_statuses) or is_terminal_status(
+        payload, hold_config.failure_status_path, hold_config.failure_status_values
+    ):
+        await _abandon_task_hold(hold_store, token=token, task_id=task_id)
+        return
+
     try:
-        if upstream_status in set(hold_config.terminal_http_statuses):
-            # The task is gone (expired/unknown upstream): it will never report.
-            await hold_store.settle(token=token, task_id=task_id, grace_seconds=0)
-        elif cost is not None and cost > 0:
-            await hold_store.settle(
-                token=token,
+        await hold_store.note_poll(
+            token=token, task_id=task_id, status_subpath=status_subpath
+        )
+    except Exception as exc:  # liveness only; never mask the response
+        verbose_proxy_logger.debug("feelfish: hold poll heartbeat failed: %s", exc)
+
+
+async def _attach_submit_hold(
+    *,
+    model_name: str,
+    hold_config: HoldConfig,
+    hold_store: Any,
+    hold_decision: HoldDecision,
+    payload: Any,
+    upstream_status: int,
+) -> None:
+    if upstream_status >= 500:
+        # The upstream may have accepted the task and failed afterwards: keep the
+        # money reserved until the TTL rather than release it.
+        verbose_proxy_logger.warning(
+            "feelfish: submit answered %s model=%s; hold kept until TTL",
+            upstream_status,
+            model_name,
+        )
+        return
+    if upstream_status >= 300:
+        # 4xx/3xx: not accepted, no charge will follow.
+        await _release_hold(hold_store, hold_decision)
+        return
+    if not hold_decision.hold_id:
+        return
+    task_id = extract_task_id(payload, hold_config.submit_task_id_path)
+    if not task_id:
+        # The task may exist upstream: keeping the hold is the safe side
+        # (it expires by itself). Releasing here would reopen the hole.
+        verbose_proxy_logger.warning(
+            "feelfish: no task id in submit response model=%s; hold kept until TTL",
+            model_name,
+        )
+        return
+    for attempt in range(2):
+        try:
+            # No status subpath here: the submit path is not the status path. The
+            # first poll records the real one (or the deployment's template is used).
+            await hold_store.attach_task(
+                hold_id=hold_decision.hold_id,
                 task_id=task_id,
-                grace_seconds=hold_config.settle_grace_seconds,
             )
-        elif _is_terminal_failure(payload, hold_config):
-            await hold_store.settle(token=token, task_id=task_id, grace_seconds=0)
+            return
+        except Exception as exc:
+            if attempt == 1:
+                # The task exists upstream and cannot be correlated: reconciliation
+                # can still use the deployment's status template, so log loudly and
+                # let the TTL be the safety net.
+                verbose_proxy_logger.error(
+                    "feelfish: hold attach failed twice (task=%s): %s", task_id, exc
+                )
+            else:
+                await asyncio.sleep(0.05)
+
+
+async def _abandon_task_hold(hold_store: Any, *, token: str, task_id: str) -> None:
+    try:
+        hold = await hold_store.find(token=token, task_id=task_id)
+        if hold is not None:
+            await hold_store.abandon(hold_id=hold.id)
     except Exception as exc:
-        verbose_proxy_logger.warning("feelfish: hold settle failed: %s", exc)
+        verbose_proxy_logger.warning("feelfish: hold release failed: %s", exc)
+
+
+async def _find_hold(hold_store: Any, *, token: str, task_id: str) -> Optional[Any]:
+    try:
+        return await hold_store.find(token=token, task_id=task_id)
+    except Exception as exc:
+        verbose_proxy_logger.warning("feelfish: hold lookup failed: %s", exc)
+        return None
 
 
 def _origin_value(user_api_key_dict: Any, name: str) -> Optional[float]:

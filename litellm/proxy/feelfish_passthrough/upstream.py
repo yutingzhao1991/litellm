@@ -301,13 +301,7 @@ def _build_headers(
 
     # Injected last so a forwarded client header can never shadow or duplicate
     # the credential configured on the deployment.
-    if auth.style == AuthStyle.BEARER and api_key:
-        _set_header(headers, "Authorization", f"Bearer {api_key}")
-    elif auth.style == AuthStyle.BASIC and api_key:
-        encoded = base64.b64encode(f"{api_key}:".encode()).decode()
-        _set_header(headers, "Authorization", f"Basic {encoded}")
-    elif auth.style == AuthStyle.HEADER and api_key and auth.name:
-        _set_header(headers, auth.name, api_key)
+    _apply_header_credential(headers, api_key=api_key, auth=auth)
 
     if body.multipart_parts is not None:
         # Let httpx generate the multipart boundary.
@@ -321,6 +315,58 @@ def _build_headers(
         headers["Content-Type"] = body.content_type or "application/json"
 
     return headers
+
+
+def _apply_header_credential(
+    headers: Dict[str, str], *, api_key: Optional[str], auth: UpstreamAuth
+) -> None:
+    """Attach credential styles that travel in headers (query style is separate)."""
+    if auth.style == AuthStyle.BEARER and api_key:
+        _set_header(headers, "Authorization", f"Bearer {api_key}")
+    elif auth.style == AuthStyle.BASIC and api_key:
+        encoded = base64.b64encode(f"{api_key}:".encode()).decode()
+        _set_header(headers, "Authorization", f"Basic {encoded}")
+    elif auth.style == AuthStyle.HEADER and api_key and auth.name:
+        _set_header(headers, auth.name, api_key)
+
+
+def _query_credential(
+    *, api_key: Optional[str], auth: UpstreamAuth
+) -> Optional[Tuple[str, str]]:
+    """The credential as a query parameter, when the deployment asks for it."""
+    if auth.style == AuthStyle.QUERY and api_key and auth.name:
+        return (auth.name, api_key)
+    return None
+
+
+def build_status_request(
+    *,
+    url: str,
+    api_key: Optional[str],
+    auth: UpstreamAuth,
+    extra_headers: Optional[Dict[str, Any]] = None,
+) -> UpstreamRequest:
+    """
+    GET a provider's task-status URL with the deployment credential.
+
+    Used by server-side hold reconciliation (``reconcile.py``), where there is no
+    client request whose headers could be forwarded: only the deployment's own
+    protocol headers and credential apply. Kept next to the request builder so the
+    two credential carriers (header vs. query) never diverge.
+    """
+    headers: Dict[str, str] = {}
+    for name, value in (extra_headers or {}).items():
+        if value is None:
+            continue
+        _set_header(headers, str(name), str(value))
+    _apply_header_credential(headers, api_key=api_key, auth=auth)
+    headers["Accept"] = "application/json"
+
+    params: List[Tuple[str, str]] = []
+    credential = _query_credential(api_key=api_key, auth=auth)
+    if credential is not None:
+        params.append(credential)
+    return UpstreamRequest(method="GET", url=url, headers=headers, params=params)
 
 
 def _build_query_params(
@@ -342,12 +388,13 @@ def _build_query_params(
     )
     params.extend((key, value) for key, value in request.query_params.multi_items())
 
-    if auth.style == AuthStyle.QUERY and api_key and auth.name:
+    credential = _query_credential(api_key=api_key, auth=auth)
+    if credential is not None:
         # A client-supplied parameter with the same name must not shadow (or be
         # shadowed by, depending on how the upstream reads duplicates) the
         # configured credential.
-        params = [(key, value) for key, value in params if key != auth.name]
-        params.append((auth.name, api_key))
+        params = [(key, value) for key, value in params if key != credential[0]]
+        params.append(credential)
     return params
 
 
@@ -387,6 +434,7 @@ __all__ = [
     "BLOCKED_FORWARDED_HEADERS",
     "IncomingBody",
     "UpstreamRequest",
+    "build_status_request",
     "build_target_url",
     "build_upstream_request",
     "parse_incoming_body",

@@ -276,7 +276,17 @@ class PreauthorizeHoldConfig(BaseModel):
     poll_task_id_regex: str = r"/tasks/(?P<task_id>[^/?#]+)"
     failure_status_path: Optional[str] = None
     failure_status_values: List[str] = Field(default_factory=list)
+    # Success marker: tells the reconciler that a finished task is finished even
+    # when the response carries no usage (that case is charged at the
+    # pre-authorized amount instead of becoming free).
+    success_status_path: Optional[str] = None
+    success_status_values: List[str] = Field(default_factory=list)
     terminal_http_statuses: List[int] = Field(default_factory=lambda: [404, 410])
+    # Upstream status subpath with ``{task_id}``; lets reconciliation ask about a
+    # task even when the client died before its first poll.
+    status_subpath_template: Optional[str] = None
+    # Silence (seconds) after which a hold is considered abandoned by its client.
+    reconcile_after_seconds: int = 90
     # Refuse the request when the reservation cannot be persisted: silently
     # skipping the hold would reopen the exact hole it exists to close.
     require_hold: bool = True
@@ -321,12 +331,37 @@ class PreauthorizeHoldConfig(BaseModel):
             raise ValueError("poll_task_id_regex must capture a named group `task_id`")
         return value
 
+    @field_validator("reconcile_after_seconds")
+    @classmethod
+    def _positive_reconcile_delay(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("reconcile_after_seconds must be > 0")
+        return value
+
+    @field_validator("status_subpath_template")
+    @classmethod
+    def _subpath_template(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        template = value.strip()
+        if not template:
+            return None
+        if not template.startswith("/"):
+            raise ValueError("status_subpath_template must start with '/'")
+        if "{task_id}" not in template:
+            raise ValueError("status_subpath_template must contain {task_id}")
+        return template
+
     @model_validator(mode="after")
     def _failure_values_need_a_path(self) -> "PreauthorizeHoldConfig":
         if self.failure_status_path and not self.failure_status_values:
             raise ValueError("failure_status_path needs failure_status_values")
         if self.failure_status_values and not self.failure_status_path:
             raise ValueError("failure_status_values needs failure_status_path")
+        if self.success_status_path and not self.success_status_values:
+            raise ValueError("success_status_path needs success_status_values")
+        if self.success_status_values and not self.success_status_path:
+            raise ValueError("success_status_values needs success_status_path")
         return self
 
     def to_hold_config(self) -> HoldConfig:
@@ -337,8 +372,12 @@ class PreauthorizeHoldConfig(BaseModel):
             poll_task_id_regex=self.poll_task_id_regex,
             failure_status_path=self.failure_status_path,
             failure_status_values=tuple(self.failure_status_values),
+            success_status_path=self.success_status_path,
+            success_status_values=tuple(self.success_status_values),
             terminal_http_statuses=tuple(self.terminal_http_statuses),
             require_hold=self.require_hold,
+            status_subpath_template=self.status_subpath_template,
+            reconcile_after_seconds=self.reconcile_after_seconds,
         )
 
 

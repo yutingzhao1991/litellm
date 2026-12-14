@@ -4,6 +4,8 @@ Unit tests for the FeelFish pre-flight budget guard.
 Pure functions only: no proxy, no httpx, no database.
 """
 
+import time
+
 import pytest
 
 from litellm.proxy.feelfish_passthrough.config import PreauthorizeConfigModel
@@ -308,7 +310,10 @@ async def test_settle_releases_after_grace_and_makes_room_again():
         token="sk-test", model="video", amount_usd=0.6, config=HOLD
     )
     await store.attach_task(hold_id=first.hold_id, task_id="cgt-1")
-    await store.settle(token="sk-test", task_id="cgt-1", grace_seconds=0)
+    assert await store.claim(hold_id=first.hold_id) is True
+    await store.complete(
+        hold_id=first.hold_id, charged_usd=0.6, grace_seconds=0
+    )
     again = await store.reserve(
         token="sk-test", model="video", amount_usd=0.6, config=HOLD
     )
@@ -321,9 +326,11 @@ async def test_grace_keeps_the_hold_counted():
     first = await store.reserve(
         token="sk-test", model="video", amount_usd=0.6, config=HOLD
     )
-    await store.settle(token="sk-test", task_id="missing", grace_seconds=0)
     await store.attach_task(hold_id=first.hold_id, task_id="cgt-2")
-    await store.settle(token="sk-test", task_id="cgt-2", grace_seconds=300)
+    assert await store.claim(hold_id=first.hold_id) is True
+    await store.complete(
+        hold_id=first.hold_id, charged_usd=0.6, grace_seconds=300
+    )
     blocked = await store.reserve(
         token="sk-test", model="video", amount_usd=0.6, config=HOLD
     )
@@ -331,16 +338,43 @@ async def test_grace_keeps_the_hold_counted():
 
 
 @pytest.mark.asyncio
-async def test_release_frees_the_reservation():
+async def test_abandoned_hold_frees_the_reservation():
     store = _hold_store()
     first = await store.reserve(
         token="sk-test", model="video", amount_usd=0.6, config=HOLD
     )
-    await store.release(hold_id=first.hold_id)
+    await store.abandon(hold_id=first.hold_id)
     again = await store.reserve(
         token="sk-test", model="video", amount_usd=0.6, config=HOLD
     )
     assert again.allowed is True
+
+
+@pytest.mark.asyncio
+async def test_only_one_caller_can_claim_a_hold():
+    store = _hold_store()
+    first = await store.reserve(
+        token="sk-test", model="video", amount_usd=0.6, config=HOLD
+    )
+    await store.attach_task(hold_id=first.hold_id, task_id="cgt-3")
+    # The client's terminal poll and the reconciler race on the same task: the
+    # claim is the single arbiter, so the second observer cannot charge again.
+    assert await store.claim(hold_id=first.hold_id) is True
+    assert await store.claim(hold_id=first.hold_id) is False
+
+
+@pytest.mark.asyncio
+async def test_pending_skips_holds_whose_client_is_still_polling():
+    store = _hold_store()
+    first = await store.reserve(
+        token="sk-test", model="video", amount_usd=0.6, config=HOLD
+    )
+    await store.attach_task(hold_id=first.hold_id, task_id="cgt-4")
+    assert await store.pending(stale_before=0.0, limit=10, max_checks=10) == []
+    stale = await store.pending(
+        stale_before=time.time() + 1, limit=10, max_checks=10
+    )
+    assert [hold.task_id for hold in stale] == ["cgt-4"]
 
 
 @pytest.mark.asyncio

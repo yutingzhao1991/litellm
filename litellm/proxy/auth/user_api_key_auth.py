@@ -11,7 +11,7 @@ import asyncio
 import re
 import secrets
 from datetime import datetime, timezone
-from typing import List, Optional, Tuple, cast
+from typing import Any, List, Optional, Tuple, cast
 
 import fastapi
 from fastapi import HTTPException, Request, WebSocket, status
@@ -438,6 +438,18 @@ async def check_api_key_for_custom_headers_or_pass_through_endpoints(
     return api_key
 
 
+async def _is_feelfish_status_poll(*, request: Any, model: str, llm_router: Any) -> bool:
+    """Whether this request polls an already-submitted feelfish media task."""
+    try:
+        from litellm.proxy.feelfish_passthrough.deployment import (
+            is_feelfish_poll_request,
+        )
+
+        return await is_feelfish_poll_request(request, model, llm_router)
+    except Exception:  # never let an auth shortcut break authentication
+        return False
+
+
 def _resolve_model_for_budget_checks(
     request_data: dict, route: str
 ) -> Optional[str]:
@@ -712,6 +724,17 @@ async def _user_api_key_auth_builder(  # noqa: PLR0915
                     if skip_budget_checks:
                         verbose_proxy_logger.info(
                             f"Skipping all budget checks for zero-cost model: {model}"
+                        )
+                    if not skip_budget_checks and await _is_feelfish_status_poll(
+                        request=request, model=model, llm_router=llm_router
+                    ):
+                        # The upstream task already ran (and was paid for); this GET
+                        # only reports its status, and the terminal response is where
+                        # its cost lands. Blocking it for an exhausted key would lose
+                        # both the artifact and the charge.
+                        skip_budget_checks = True
+                        verbose_proxy_logger.info(
+                            f"Skipping budget checks for feelfish status poll: {model}"
                         )
 
                 # Fetch project object for JWT path if project_id is set

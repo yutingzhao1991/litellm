@@ -58,6 +58,12 @@ class SpendRecord:
     start_time: datetime
     end_time: datetime
     extra_breakdown: Dict[str, Any] = field(default_factory=dict)
+    # Asynchronous media tasks: the upstream task id and the request subpath are
+    # the only way to correlate one task's log rows (submit + every poll) and to
+    # join a reconciled charge back to its hold. Persisted through
+    # `spend_logs_metadata` — the one free-form bucket LiteLLM writes to SpendLogs.
+    task_id: Optional[str] = None
+    status_subpath: str = ""
 
 
 SpendRecorder = Callable[[SpendRecord], Awaitable[None]]
@@ -111,6 +117,7 @@ async def record_feelfish_spend(record: SpendRecord) -> None:
                 **record.billing.to_breakdown(),
                 **record.extra_breakdown,
             }
+        _add_task_metadata(metadata, record)
         _add_trusted_budget_metadata(metadata, record.user_api_key_dict)
 
     logging_obj.model_call_details["custom_llm_provider"] = FEELFISH_PROVIDER
@@ -262,6 +269,29 @@ async def _emit_failure_logging_event(
         )
     except Exception as exc:  # pragma: no cover - must not mask the request error
         verbose_proxy_logger.debug("feelfish: failure logging event failed: %s", exc)
+
+
+def _add_task_metadata(metadata: Dict[str, Any], record: SpendRecord) -> None:
+    """
+    Attach the asynchronous task identity to a spend row.
+
+    `SpendLogs.metadata` is filtered through `SpendLogsMetadata`, so arbitrary
+    keys are dropped; `spend_logs_metadata` is the sanctioned pass-through bucket
+    for extra k/v pairs.
+    """
+    extra: Dict[str, Any] = {}
+    if record.task_id:
+        extra["feelfish_task_id"] = record.task_id
+    if record.status_subpath:
+        extra["feelfish_subpath"] = record.status_subpath
+    if record.extra_breakdown.get("reconciled"):
+        extra["feelfish_reconciled"] = True
+    if not extra:
+        return
+    existing = metadata.get("spend_logs_metadata")
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    merged.update(extra)
+    metadata["spend_logs_metadata"] = merged
 
 
 def _add_trusted_budget_metadata(
