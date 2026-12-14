@@ -423,7 +423,7 @@ class InMemoryHoldStore:
         expired = 0
         async with self._lock:
             for hold in self._holds.values():
-                if hold["status"] in (HOLD_ACTIVE, HOLD_SETTLING) and hold["expires_at"] <= now:
+                if hold["status"] == HOLD_ACTIVE and hold["expires_at"] <= now:
                     hold["status"] = HOLD_EXPIRED
                     hold["released_at"] = now
                     expired += 1
@@ -450,7 +450,7 @@ class InMemoryHoldStore:
                 and (hold.get("last_activity_at") or hold["created_at"]) <= stale_before
                 and int(hold.get("check_count") or 0) < max_checks
             ]
-            stale.sort(key=lambda item: item["created_at"])
+            stale.sort(key=lambda item: item.get("last_activity_at") or item["created_at"])
             return [_record_from_mapping(hold) for hold in stale[:limit]]
 
 
@@ -760,7 +760,7 @@ class DbHoldStore:
             'AND "expires_at" > now() '
             'AND "last_activity_at" <= now() - make_interval(secs => $1) '
             'AND "check_count" < $2 '
-            'ORDER BY "created_at" LIMIT $3',
+            'ORDER BY "last_activity_at" LIMIT $3',
             float(age_seconds),
             int(max_checks),
             int(limit),

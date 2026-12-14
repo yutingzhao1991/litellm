@@ -341,11 +341,9 @@ class PreauthorizeHoldConfig(BaseModel):
     @field_validator("status_subpath_template")
     @classmethod
     def _subpath_template(cls, value: Optional[str]) -> Optional[str]:
-        if value is None:
+        if value is None or not value.strip():
             return None
         template = value.strip()
-        if not template:
-            return None
         if not template.startswith("/"):
             raise ValueError("status_subpath_template must start with '/'")
         if "{task_id}" not in template:
@@ -354,6 +352,14 @@ class PreauthorizeHoldConfig(BaseModel):
 
     @model_validator(mode="after")
     def _failure_values_need_a_path(self) -> "PreauthorizeHoldConfig":
+        # Required on purpose: it is the only way to reconcile a task whose client
+        # died before its first poll, and a hold that cannot be reconciled is
+        # exactly the "generate for free" hole this feature exists to close.
+        if not self.status_subpath_template:
+            raise ValueError(
+                "status_subpath_template is required when hold is enabled "
+                '(e.g. "/api/v1/tasks/{task_id}")'
+            )
         if self.failure_status_path and not self.failure_status_values:
             raise ValueError("failure_status_path needs failure_status_values")
         if self.failure_status_values and not self.failure_status_path:

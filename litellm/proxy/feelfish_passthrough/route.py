@@ -456,6 +456,7 @@ async def _buffered_response(
             payload=response_payload,
             upstream_status=upstream_response.status_code,
             status_subpath=subpath,
+            charged=charge.hold_id is not None,
         )
         await _complete_charge(
             charge, hold_config=hold_config, hold_store=hold_store
@@ -481,6 +482,7 @@ async def _buffered_response(
             payload=response_payload,
             upstream_status=upstream_response.status_code,
             status_subpath=subpath,
+            charged=False,
         )
     await _close_upstream_response(upstream_response)
 
@@ -1395,6 +1397,7 @@ async def _sync_hold_ledger(
     payload: Any,
     upstream_status: int,
     status_subpath: str,
+    charged: bool,
 ) -> None:
     """
     Keep the reservation ledger in sync with what this response means.
@@ -1425,6 +1428,12 @@ async def _sync_hold_ledger(
     if not task_id:
         return
 
+    if charged:
+        # This very response was just billed. A response that both carries usage
+        # and a terminal failure marker must not be released afterwards: the
+        # ledger would say "released but charged", and the next replay of the
+        # same poll could claim it again.
+        return
     if upstream_status in set(hold_config.terminal_http_statuses) or is_terminal_status(
         payload, hold_config.failure_status_path, hold_config.failure_status_values
     ):
@@ -1519,14 +1528,24 @@ async def _abandon_verified_task_hold(
     hold = await _find_hold(hold_store, token=token, task_id=task_id)
     if hold is None:
         return
-    expected = hold_config.render_status_subpath(task_id=task_id) or hold.status_subpath
-    if expected is None or _normalize_subpath(expected) != _normalize_subpath(status_subpath):
+    candidates = [
+        candidate
+        for candidate in (
+            hold_config.render_status_subpath(task_id=task_id),
+            hold.status_subpath,
+        )
+        if candidate
+    ]
+    normalized = _normalize_subpath(status_subpath)
+    if not candidates or all(
+        _normalize_subpath(candidate) != normalized for candidate in candidates
+    ):
         verbose_proxy_logger.warning(
             "feelfish: ignoring terminal marker for task %s from a non-status path "
             "(%s != %s); hold kept",
             task_id,
             status_subpath,
-            expected,
+            " or ".join(candidates) if candidates else None,
         )
         return
     try:

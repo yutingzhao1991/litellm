@@ -804,9 +804,6 @@ def test_a_404_from_a_non_status_path_does_not_release_the_hold():
     store = InMemoryHoldStore()
     store.seed_balance("sk-test", max_budget=1.0, spend=0.0)
     deployment = _hold_deployment()
-    del deployment["litellm_params"]["passthrough"]["preauthorize"]["hold"][
-        "status_subpath_template"
-    ]
 
     def upstream(request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
@@ -818,7 +815,8 @@ def test_a_404_from_a_non_status_path_does_not_release_the_hold():
         assert (
             client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 200
         )
-        # Matches the poll regex, but it is not the task's status endpoint.
+        # Matches the poll regex, but it is not the declared status endpoint
+        # (`/tasks/{task_id}`): a 404 from here says nothing about the task.
         assert (
             client.get("/feelfish/doubao-tts/probe/tasks/cgt-real").status_code == 404
         )
@@ -899,3 +897,111 @@ def test_a_late_terminal_poll_after_the_ttl_is_still_charged():
         assert store.holds()[0].status == "settled"
     finally:
         client.close()
+
+
+def test_a_billable_submit_is_charged_once_not_per_poll():
+    """`cost_per_request` deployments bill the submit; polls must not bill again."""
+    from litellm.proxy.feelfish_passthrough.precharge import InMemoryHoldStore
+
+    store = InMemoryHoldStore()
+    store.seed_balance("sk-test", max_budget=1.0, spend=0.0)
+    # No usage in the submit response: the fallback chain prices it at
+    # `cost_per_request`, so the submit itself becomes billable.
+    deployment = _deployment(
+        billing={"rules": [CHARACTER_RULE], "cost_per_request": 0.2},
+        passthrough={
+            "preauthorize": {
+                "max_cost": 2.4,
+                "rules": [{"path": "duration", "unit": "second", "unit_price": 0.1}],
+                "hold": {
+                    "ttl_seconds": 600,
+                    "settle_grace_seconds": 0,
+                    "submit_task_id_path": "id",
+                    "status_subpath_template": "/tasks/{task_id}",
+                },
+            }
+        },
+    )
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "cgt-flat"})
+        return httpx.Response(
+            200, json={"status": "SUCCEEDED", "usage": {"text_words": 100}}
+        )
+
+    client, recorder, _http = _build_app(deployment, upstream, hold_store=store)
+    try:
+        assert (
+            client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 200
+        )
+        # The task id must be attached even though the submit itself was billable.
+        assert store.holds()[0].task_id == "cgt-flat"
+        assert client.get("/feelfish/doubao-tts/tasks/cgt-flat").status_code == 200
+        assert client.get("/feelfish/doubao-tts/tasks/cgt-flat").status_code == 200
+
+        charged = [record for record in recorder.records if record.cost > 0]
+        assert len(charged) == 1
+        assert charged[0].cost == pytest.approx(0.2)
+        assert store.holds()[0].status == "settled"
+    finally:
+        client.close()
+
+
+def test_a_billable_failed_task_is_not_both_charged_and_released():
+    """A response that carries usage *and* a failure marker must stay consistent."""
+    from litellm.proxy.feelfish_passthrough.precharge import InMemoryHoldStore
+
+    store = InMemoryHoldStore()
+    store.seed_balance("sk-test", max_budget=1.0, spend=0.0)
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "cgt-odd"})
+        # Upstream reports failure but still accounts some usage.
+        return httpx.Response(
+            200, json={"status": "FAILED", "usage": {"text_words": 100}}
+        )
+
+    client, recorder, _http = _build_app(
+        _success_hold_deployment(), upstream, hold_store=store
+    )
+    try:
+        assert (
+            client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 200
+        )
+        assert client.get("/feelfish/doubao-tts/tasks/cgt-odd").status_code == 200
+        assert client.get("/feelfish/doubao-tts/tasks/cgt-odd").status_code == 200
+
+        charged = [record for record in recorder.records if record.cost > 0]
+        # Charged once, and the ledger agrees: "released but charged" would let the
+        # replayed poll claim the row again.
+        assert len(charged) == 1
+        hold = store.holds()[0]
+        assert hold.status == "settled"
+        assert hold.charged_usd == pytest.approx(0.05)
+    finally:
+        client.close()
+
+
+def test_expiry_does_not_touch_a_hold_mid_settlement():
+    import asyncio
+
+    from litellm.proxy.feelfish_passthrough.precharge import InMemoryHoldStore
+
+    store = InMemoryHoldStore()
+    store.seed_balance("sk-test", max_budget=1.0, spend=0.0)
+    decision = asyncio.run(
+        store.reserve(
+            token="sk-test",
+            model="video",
+            amount_usd=0.5,
+            config=__import__(
+                "litellm.proxy.feelfish_passthrough.precharge", fromlist=["HoldConfig"]
+            ).HoldConfig(ttl_seconds=600),
+        )
+    )
+    asyncio.run(store.claim(hold_id=decision.hold_id))
+    store.age_hold(decision.hold_id, 10_000)
+    assert asyncio.run(store.expire_overdue()) == 0
+    assert store.holds()[0].status == "settling"

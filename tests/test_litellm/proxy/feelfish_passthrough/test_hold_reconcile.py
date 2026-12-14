@@ -310,9 +310,14 @@ def test_status_subpath_template_requires_a_task_placeholder():
 def test_status_subpath_template_renders_the_task_id():
     config = _hold_config_from(_hold(status_subpath_template="/v1/tasks/{task_id}"))
     assert config.render_status_subpath(task_id="abc") == "/v1/tasks/abc"
-    assert _hold_config_from(_hold(status_subpath_template=None)).render_status_subpath(
-        task_id="abc"
-    ) is None
+
+
+def test_status_subpath_template_is_required_for_holds():
+    """A hold that cannot be looked up later is the free-generation hole."""
+    without_template = _hold()
+    without_template.pop("status_subpath_template")
+    with pytest.raises(Exception):
+        _hold_config_from(without_template)
 
 
 def test_success_marker_needs_values_and_a_path():
@@ -386,9 +391,42 @@ async def test_reconcile_delay_is_per_model_not_a_global_constant():
 
 
 @pytest.mark.asyncio
-async def test_failed_charge_write_hands_the_hold_back():
+async def test_key_lookup_failure_hands_the_hold_back():
+    """A failure *before* the spend is handed over is safe to retry."""
     store = _store()
     hold_id = await _reserve(store)
+
+    async def broken_key_loader(token: str) -> Any:
+        raise RuntimeError("key row missing")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"output": {"task_status": "SUCCEEDED"}, "usage": {"duration": 5}},
+        )
+
+    reconciler = HoldReconciler(
+        store=store,
+        llm_router=_FakeRouter(_deployment()),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        recorder=_RecordingSpendRecorder(),
+        key_loader=broken_key_loader,
+    )
+    summary = await reconciler.run_once()
+
+    assert summary.failed == 1
+    hold = store.holds()[0]
+    assert hold.id == hold_id
+    # Back to `active`: a later pass (or the client's own terminal poll) can retry.
+    assert hold.status == "active"
+    assert hold.charged_usd is None
+
+
+@pytest.mark.asyncio
+async def test_recorder_failure_keeps_the_hold_settling():
+    """A failure *inside* the spend write may already have charged: never retry."""
+    store = _store()
+    await _reserve(store)
 
     class _BrokenRecorder:
         async def __call__(self, record: Any) -> None:
@@ -406,13 +444,12 @@ async def test_failed_charge_write_hands_the_hold_back():
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
         recorder=_BrokenRecorder(),
         key_loader=_key_loader,
-        stale_after_seconds=0,
     )
     summary = await reconciler.run_once()
 
     assert summary.failed == 1
     hold = store.holds()[0]
-    # Back to `active`: a later pass (or the client's own terminal poll) can retry,
-    # instead of the row sitting in `settling` forever with nobody able to charge.
-    assert hold.status == "active"
+    # Unknown whether the charge landed: `settling` keeps it counted, visible and
+    # out of the reconciler's reach instead of risking a second charge.
+    assert hold.status == "settling"
     assert hold.charged_usd is None

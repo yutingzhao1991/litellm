@@ -91,6 +91,17 @@ MAX_STATUS_BODY_BYTES = 2 * 1024 * 1024
 COMPLETE_RETRIES = 3
 
 
+class ChargeUncertain(Exception):
+    """
+    The spend write raised *after* it was handed to the recorder.
+
+    `record_feelfish_spend` writes the spend row inside the logging pipeline and
+    then runs synchronous callbacks; an exception there does not tell us whether
+    the charge landed. Retrying it could bill the task twice, so the hold is left
+    in `settling` (visible, counted until the TTL) instead of being retried.
+    """
+
+
 @dataclass
 class ReconcileSummary:
     """One pass over the hold ledger, for logs and tests."""
@@ -340,9 +351,22 @@ class HoldReconciler:
                 status_subpath=status_subpath,
                 status_code=check.status_code,
             )
+        except ChargeUncertain as exc:
+            # The spend may already be written: keep `settling` (nobody re-claims
+            # it, the row stays counted until the TTL) and make the mismatch loud
+            # enough to reconcile by hand.
+            verbose_proxy_logger.error(
+                "feelfish: reconciled charge for hold=%s task=%s is uncertain, "
+                "left in settling: %s",
+                hold.id,
+                hold.task_id,
+                exc,
+            )
+            summary.failed += 1
+            return
         except Exception:
-            # Nothing was (fully) written: hand the hold back so a later pass — or
-            # the client's own terminal poll — can still charge it.
+            # Failed before the spend was handed over: hand the hold back so a later
+            # pass — or the client's own terminal poll — can still charge it.
             await self._best_effort(lambda: self._store.release_claim(hold_id=hold.id))
             raise
         summary.charged += 1
@@ -459,6 +483,8 @@ class HoldReconciler:
         method and headers (to attribute the charge), and this request was issued
         by the gateway, not by a client.
         """
+        # Key lookup is side-effect free: a failure here cannot have written a
+        # charge, so the caller may safely hand the hold back.
         user_api_key_dict = await self._load_key(hold.token)
         call_id = str(uuid.uuid4())
         now = datetime.now()
@@ -480,7 +506,11 @@ class HoldReconciler:
             task_id=hold.task_id,
             status_subpath=status_subpath,
         )
-        await self._recorder(record)
+        try:
+            await self._recorder(record)
+        except Exception as exc:
+            # From here on the charge may or may not be in the database.
+            raise ChargeUncertain(str(exc)) from exc
         return call_id
 
     async def _complete(
@@ -600,6 +630,7 @@ async def _load_key_from_proxy(token: str) -> Any:
 
 
 __all__ = [
+    "ChargeUncertain",
     "DEFAULT_BATCH_SIZE",
     "DEFAULT_INTERVAL_SECONDS",
     "DEFAULT_MAX_CHECKS",
