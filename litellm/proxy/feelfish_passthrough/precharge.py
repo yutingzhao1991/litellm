@@ -191,7 +191,9 @@ class HoldStore(Protocol):
 
     async def abandon(self, *, hold_id: str) -> None: ...
 
-    async def expire(self, *, hold_id: str) -> None: ...
+    async def release_claim(self, *, hold_id: str) -> None: ...
+
+    async def expire_overdue(self) -> int: ...
 
     async def touch(self, *, hold_id: str) -> None: ...
 
@@ -248,6 +250,16 @@ class InMemoryHoldStore:
             _record_from_mapping(hold)
             for hold in sorted(self._holds.values(), key=lambda item: item["created_at"])
         ]
+
+    def age_hold(self, hold_id: str, seconds: float) -> None:
+        """Test helper: pretend the hold (and its client's last poll) is older."""
+        hold = self._holds.get(hold_id)
+        if hold is None:
+            return
+        hold["created_at"] = hold["created_at"] - seconds
+        hold["expires_at"] = hold["expires_at"] - seconds
+        if hold.get("last_activity_at") is not None:
+            hold["last_activity_at"] = hold["last_activity_at"] - seconds
 
     async def reserve(
         self,
@@ -396,13 +408,26 @@ class InMemoryHoldStore:
             hold["released_at"] = now
             hold["last_activity_at"] = now
 
-    async def expire(self, *, hold_id: str) -> None:
+    async def release_claim(self, *, hold_id: str) -> None:
+        """Undo a claim whose charge could not be written (settling → active)."""
         async with self._lock:
             hold = self._holds.get(hold_id)
-            if hold is None or hold["status"] not in (HOLD_ACTIVE, HOLD_SETTLING):
+            if hold is None or hold["status"] != HOLD_SETTLING:
                 return
-            hold["status"] = HOLD_EXPIRED
-            hold["released_at"] = _now()
+            hold["status"] = HOLD_ACTIVE
+            hold["last_activity_at"] = _now()
+
+    async def expire_overdue(self) -> int:
+        """Mark holds past their TTL as expired (audit only; they stop counting by time)."""
+        now = _now()
+        expired = 0
+        async with self._lock:
+            for hold in self._holds.values():
+                if hold["status"] in (HOLD_ACTIVE, HOLD_SETTLING) and hold["expires_at"] <= now:
+                    hold["status"] = HOLD_EXPIRED
+                    hold["released_at"] = now
+                    expired += 1
+        return expired
 
     async def touch(self, *, hold_id: str) -> None:
         async with self._lock:
@@ -420,6 +445,7 @@ class InMemoryHoldStore:
                 hold
                 for hold in self._holds.values()
                 if hold["status"] == HOLD_ACTIVE
+                and hold.get("task_id")
                 and hold["expires_at"] > now
                 and (hold.get("last_activity_at") or hold["created_at"]) <= stale_before
                 and int(hold.get("check_count") or 0) < max_checks
@@ -612,7 +638,7 @@ class DbHoldStore:
             f'UPDATE "{HOLD_TABLE}" SET "task_id" = $2, '
             '"status_subpath" = COALESCE("status_subpath", $3), '
             '"last_activity_at" = now() '
-            'WHERE "id" = $1 AND "status" = \'active\'',
+            'WHERE "id" = $1 AND "status" IN (\'active\', \'settling\')',
             hold_id,
             task_id,
             status_subpath,
@@ -649,7 +675,10 @@ class DbHoldStore:
         rows = await self._prisma.db.query_raw(
             f'UPDATE "{HOLD_TABLE}" SET "status" = \'settling\', '
             '"last_activity_at" = now() '
-            'WHERE "id" = $1 AND "status" = ANY($2::text[]) AND "expires_at" > now() '
+            # No `expires_at` filter on purpose: the TTL bounds how long a hold
+            # *reserves* balance, not whether a task that finished later may be
+            # charged. A terminal poll after the TTL must still settle.
+            'WHERE "id" = $1 AND "status" = ANY($2::text[]) '
             'RETURNING "id"',
             hold_id,
             list(from_statuses),
@@ -689,12 +718,28 @@ class DbHoldStore:
             hold_id,
         )
 
-    async def expire(self, *, hold_id: str) -> None:
+    async def release_claim(self, *, hold_id: str) -> None:
+        """Undo a claim whose charge could not be written (settling → active)."""
         await self._prisma.db.execute_raw(
-            f'UPDATE "{HOLD_TABLE}" SET "status" = \'expired\', "released_at" = now() '
-            'WHERE "id" = $1 AND "status" IN (\'active\', \'settling\')',
+            f'UPDATE "{HOLD_TABLE}" SET "status" = \'active\', "last_activity_at" = now() '
+            'WHERE "id" = $1 AND "status" = \'settling\'',
             hold_id,
         )
+
+    async def expire_overdue(self) -> int:
+        """
+        Mark holds past their TTL as expired.
+
+        TTL already excludes them from the balance arithmetic, so this is audit
+        bookkeeping: without it the table keeps rows that look "active forever"
+        and any status-based monitoring is wrong.
+        """
+        rows = await self._prisma.db.query_raw(
+            f'UPDATE "{HOLD_TABLE}" SET "status" = \'expired\', "released_at" = now() '
+            'WHERE "status" IN (\'active\', \'settling\') AND "expires_at" <= now() '
+            'RETURNING "id"'
+        )
+        return len(rows or [])
 
     async def touch(self, *, hold_id: str) -> None:
         await self._prisma.db.execute_raw(
@@ -711,6 +756,7 @@ class DbHoldStore:
         rows = await self._prisma.db.query_raw(
             f'SELECT * FROM "{HOLD_TABLE}" '
             'WHERE "status" = \'active\' '
+            'AND "task_id" IS NOT NULL '
             'AND "expires_at" > now() '
             'AND "last_activity_at" <= now() - make_interval(secs => $1) '
             'AND "check_count" < $2 '

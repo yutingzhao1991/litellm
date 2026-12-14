@@ -54,6 +54,7 @@ from .preauthorize import (
 from .reconcile import HoldReconciler
 from .precharge import (
     HOLD_ACTIVE,
+    HOLD_RELEASED,
     DbHoldStore,
     HoldConfig,
     HoldDecision,
@@ -440,6 +441,21 @@ async def _buffered_response(
                 task_id=charge.task_id,
                 status_subpath=subpath if charge.task_id else "",
             )
+        # Attach the upstream task id *before* closing the hold: a submit response
+        # that is billable (`cost_per_request` / request-body rules) closes the
+        # hold in the same call, and losing the task id there would let the
+        # terminal poll bill the same generation a second time.
+        await _sync_hold_ledger(
+            request=request,
+            model_name=model_name,
+            hold_config=hold_config,
+            hold_store=hold_store,
+            hold_decision=hold_decision,
+            user_api_key_dict=user_api_key_dict,
+            payload=response_payload,
+            upstream_status=upstream_response.status_code,
+            status_subpath=subpath,
+        )
         await _complete_charge(
             charge, hold_config=hold_config, hold_store=hold_store
         )
@@ -452,17 +468,19 @@ async def _buffered_response(
             call_id=call_id,
             start_time=start_time,
         )
-    await _sync_hold_ledger(
-        request=request,
-        model_name=model_name,
-        hold_config=hold_config,
-        hold_store=hold_store,
-        hold_decision=hold_decision,
-        user_api_key_dict=user_api_key_dict,
-        payload=response_payload,
-        upstream_status=upstream_response.status_code,
-        status_subpath=subpath,
-    )
+        # Error responses never have a task id to attach, but a 404 / terminal
+        # failure marker still has to release the reservation.
+        await _sync_hold_ledger(
+            request=request,
+            model_name=model_name,
+            hold_config=hold_config,
+            hold_store=hold_store,
+            hold_decision=hold_decision,
+            user_api_key_dict=user_api_key_dict,
+            payload=response_payload,
+            upstream_status=upstream_response.status_code,
+            status_subpath=subpath,
+        )
     await _close_upstream_response(upstream_response)
 
     headers = _build_response_headers(
@@ -1214,10 +1232,11 @@ def _hold_rejection(decision: HoldDecision) -> ProxyException:
 
 
 async def _release_hold(store: Optional[Any], decision: Optional[HoldDecision]) -> None:
+    """Give the reservation back: the upstream provably never accepted the task."""
     if store is None or decision is None or not decision.hold_id:
         return
     try:
-        await store.release(hold_id=decision.hold_id)
+        await store.abandon(hold_id=decision.hold_id)
     except Exception as exc:  # releasing must never mask the original failure
         verbose_proxy_logger.warning("feelfish: hold release failed: %s", exc)
 
@@ -1325,7 +1344,11 @@ async def _plan_charge(
     if cost <= 0 or hold_id is None:
         return ChargePlan(cost=cost, task_id=task_id)
 
-    claimed = await hold_store.claim(hold_id=hold_id, from_statuses=(HOLD_ACTIVE,))
+    # `released` is accepted too: an early 4xx/404 releases the reservation, but a
+    # terminal response that later proves the task exists must still be billed.
+    claimed = await hold_store.claim(
+        hold_id=hold_id, from_statuses=(HOLD_ACTIVE, HOLD_RELEASED)
+    )
     if not claimed:
         return ChargePlan(cost=cost, task_id=task_id, skip_spend=True)
     return ChargePlan(cost=cost, task_id=task_id, hold_id=hold_id)
@@ -1347,11 +1370,12 @@ async def _complete_charge(
             grace_seconds=hold_config.settle_grace_seconds if hold_config else 0,
         )
     except Exception as exc:
-        # The charge is already recorded; the row stays in `settling`, which stops
-        # counting by itself. Never retry the charge here: a second write would
-        # bill the same task twice.
+        # The charge is already recorded. The row stays in `settling`, so it keeps
+        # counting until `expires_at` and nobody re-claims it — deliberately: a
+        # second write would bill the same task twice. Loud because it means the
+        # ledger and the charge disagree.
         verbose_proxy_logger.error(
-            "feelfish: hold %s settled charge could not be closed: %s",
+            "feelfish: hold %s settled charge could not be closed (row stays settling): %s",
             charge.hold_id,
             exc,
         )
@@ -1401,7 +1425,13 @@ async def _sync_hold_ledger(
     if upstream_status in set(hold_config.terminal_http_statuses) or is_terminal_status(
         payload, hold_config.failure_status_path, hold_config.failure_status_values
     ):
-        await _abandon_task_hold(hold_store, token=token, task_id=task_id)
+        await _abandon_verified_task_hold(
+            hold_store,
+            hold_config=hold_config,
+            token=token,
+            task_id=task_id,
+            status_subpath=status_subpath,
+        )
         return
 
     try:
@@ -1466,13 +1496,44 @@ async def _attach_submit_hold(
                 await asyncio.sleep(0.05)
 
 
-async def _abandon_task_hold(hold_store: Any, *, token: str, task_id: str) -> None:
+async def _abandon_verified_task_hold(
+    hold_store: Any,
+    *,
+    hold_config: HoldConfig,
+    token: str,
+    task_id: str,
+    status_subpath: str,
+) -> None:
+    """
+    Release a hold only when *this* response really is the task's status endpoint.
+
+    A 404 from some other path (a mistyped poll URL, a probe) says nothing about
+    the task, and releasing on it would hand out a free generation: the terminal
+    poll could no longer claim the (already released) hold. So the request must
+    match the status subpath the deployment declares, or the one recorded by an
+    earlier poll.
+    """
+    hold = await _find_hold(hold_store, token=token, task_id=task_id)
+    if hold is None:
+        return
+    expected = hold_config.render_status_subpath(task_id=task_id) or hold.status_subpath
+    if expected is None or _normalize_subpath(expected) != _normalize_subpath(status_subpath):
+        verbose_proxy_logger.warning(
+            "feelfish: ignoring terminal marker for task %s from a non-status path "
+            "(%s != %s); hold kept",
+            task_id,
+            status_subpath,
+            expected,
+        )
+        return
     try:
-        hold = await hold_store.find(token=token, task_id=task_id)
-        if hold is not None:
-            await hold_store.abandon(hold_id=hold.id)
+        await hold_store.abandon(hold_id=hold.id)
     except Exception as exc:
         verbose_proxy_logger.warning("feelfish: hold release failed: %s", exc)
+
+
+def _normalize_subpath(value: str) -> str:
+    return (value or "").strip().strip("/")
 
 
 async def _find_hold(hold_store: Any, *, token: str, task_id: str) -> Optional[Any]:

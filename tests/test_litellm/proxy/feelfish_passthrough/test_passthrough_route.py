@@ -603,6 +603,8 @@ def _hold_deployment(**hold_overrides: Any) -> Dict[str, Any]:
         "ttl_seconds": 600,
         "settle_grace_seconds": 0,
         "submit_task_id_path": "id",
+        # The route only trusts a 404 from the declared status endpoint.
+        "status_subpath_template": "/tasks/{task_id}",
     }
     hold.update(hold_overrides)
     return _deployment(
@@ -764,5 +766,99 @@ def test_success_without_usage_charges_the_preauthorized_estimate():
         # duration 6 × 0.1 = the pre-authorized amount the user consented to.
         assert charged[0].cost == pytest.approx(0.6)
         assert store.holds()[0].charged_usd == pytest.approx(0.6)
+    finally:
+        client.close()
+
+
+def test_rejected_submit_releases_the_hold():
+    """An upstream 4xx means no task exists: the reservation must go back now."""
+    from litellm.proxy.feelfish_passthrough.precharge import InMemoryHoldStore
+
+    store = InMemoryHoldStore()
+    store.seed_balance("sk-test", max_budget=1.0, spend=0.0)
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"message": "invalid prompt"}})
+
+    client, _recorder, _http = _build_app(
+        _hold_deployment(), upstream, hold_store=store
+    )
+    try:
+        assert (
+            client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 400
+        )
+        hold = store.holds()[0]
+        assert hold.status == "released"
+        # Balance is usable again right away (the TTL is not the fallback plan).
+        assert (
+            client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 400
+        )
+    finally:
+        client.close()
+
+
+def test_a_404_from_a_non_status_path_does_not_release_the_hold():
+    """A crafted/probing 404 must not be able to cancel a real reservation."""
+    from litellm.proxy.feelfish_passthrough.precharge import InMemoryHoldStore
+
+    store = InMemoryHoldStore()
+    store.seed_balance("sk-test", max_budget=1.0, spend=0.0)
+    deployment = _hold_deployment()
+    del deployment["litellm_params"]["passthrough"]["preauthorize"]["hold"][
+        "status_subpath_template"
+    ]
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "cgt-real"})
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    client, _recorder, _http = _build_app(deployment, upstream, hold_store=store)
+    try:
+        assert (
+            client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 200
+        )
+        # Matches the poll regex, but it is not the task's status endpoint.
+        assert (
+            client.get("/feelfish/doubao-tts/probe/tasks/cgt-real").status_code == 404
+        )
+        assert store.holds()[0].status == "active"
+    finally:
+        client.close()
+
+
+def test_a_terminal_poll_after_release_is_still_charged():
+    """Releasing on a 404 must not become a way to get a finished task for free."""
+    from litellm.proxy.feelfish_passthrough.precharge import InMemoryHoldStore
+
+    store = InMemoryHoldStore()
+    store.seed_balance("sk-test", max_budget=1.0, spend=0.0)
+    calls = {"n": 0}
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "cgt-late"})
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(404, json={"error": {"message": "not ready"}})
+        return httpx.Response(
+            200, json={"status": "SUCCEEDED", "usage": {"text_words": 100}}
+        )
+
+    client, recorder, _http = _build_app(
+        _success_hold_deployment(), upstream, hold_store=store
+    )
+    try:
+        assert (
+            client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 200
+        )
+        assert client.get("/feelfish/doubao-tts/tasks/cgt-late").status_code == 404
+        assert store.holds()[0].status == "released"
+        assert client.get("/feelfish/doubao-tts/tasks/cgt-late").status_code == 200
+
+        charged = [record for record in recorder.records if record.cost > 0]
+        assert len(charged) == 1
+        assert charged[0].cost == pytest.approx(0.05)
+        assert store.holds()[0].status == "settled"
     finally:
         client.close()

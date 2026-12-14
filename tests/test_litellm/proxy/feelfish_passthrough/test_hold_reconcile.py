@@ -91,6 +91,8 @@ async def _reserve(store: InMemoryHoldStore, *, task_id: str = "t-1") -> str:
     )
     assert decision.allowed and decision.hold_id
     await store.attach_task(hold_id=decision.hold_id, task_id=task_id)
+    # Older than `reconcile_after_seconds`: the client is presumed gone.
+    store.age_hold(decision.hold_id, 300)
     return decision.hold_id
 
 
@@ -237,7 +239,7 @@ async def test_a_claimed_hold_is_not_charged_twice():
 @pytest.mark.asyncio
 async def test_client_polling_activity_keeps_the_reconciler_away():
     store = _store()
-    await _reserve(store)
+    hold_id = await _reserve(store)
     await store.note_poll(token="sk-test", task_id="t-1")
 
     def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover
@@ -265,6 +267,7 @@ async def test_missing_poll_subpath_falls_back_to_the_declared_template():
     )
     # The client died before its first poll: only the submit task id is known.
     await store.attach_task(hold_id=decision.hold_id, task_id="t-9")
+    store.age_hold(decision.hold_id, 300)
     assert store.holds()[0].status_subpath is None
 
     seen: List[str] = []
@@ -322,3 +325,94 @@ def test_success_marker_needs_values_and_a_path():
     values_only.pop("success_status_path")
     with pytest.raises(Exception):
         _hold_config_from(values_only)
+
+
+@pytest.mark.asyncio
+async def test_reconcile_delay_is_per_model_not_a_global_constant():
+    """The declared `reconcile_after_seconds` must actually gate the check."""
+
+    def _never(request: httpx.Request) -> httpx.Response:  # pragma: no cover
+        raise AssertionError("a hold that is not stale enough must not be checked")
+
+    def _handler(hold: Dict[str, Any]):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"output": {"task_status": "SUCCEEDED"}, "usage": {"duration": 5}},
+            )
+
+        return handler
+
+    store = _store()
+    decision = await store.reserve(
+        token="sk-test",
+        model="wan3.0-video",
+        amount_usd=0.5,
+        config=_hold_config_from(_hold(reconcile_after_seconds=300)),
+    )
+    await store.attach_task(hold_id=decision.hold_id, task_id="t-1")
+    store.age_hold(decision.hold_id, 100)
+
+    patient = HoldReconciler(
+        store=store,
+        llm_router=_FakeRouter(_deployment(hold=_hold(reconcile_after_seconds=300))),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_never)),
+        recorder=_RecordingSpendRecorder(),
+        key_loader=_key_loader,
+        stale_after_seconds=0,
+    )
+    # 300 s declared, only 100 s of silence: the candidate is picked up by the
+    # store query but skipped before any upstream call (the handler would raise).
+    summary = await patient.run_once()
+    assert summary.checked == 1
+    assert summary.skipped == 1
+    assert summary.charged == 0
+
+    recorder = _RecordingSpendRecorder()
+    impatient = HoldReconciler(
+        store=store,
+        llm_router=_FakeRouter(_deployment(hold=_hold(reconcile_after_seconds=5))),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_handler(None))),
+        recorder=recorder,
+        key_loader=_key_loader,
+        stale_after_seconds=0,
+    )
+    summary = await impatient.run_once()
+
+    assert summary.checked == 1
+    assert summary.skipped == 0
+    assert summary.charged == 1
+    assert recorder.records[0].cost == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_failed_charge_write_hands_the_hold_back():
+    store = _store()
+    hold_id = await _reserve(store)
+
+    class _BrokenRecorder:
+        async def __call__(self, record: Any) -> None:
+            raise RuntimeError("spend table unavailable")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"output": {"task_status": "SUCCEEDED"}, "usage": {"duration": 5}},
+        )
+
+    reconciler = HoldReconciler(
+        store=store,
+        llm_router=_FakeRouter(_deployment()),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        recorder=_BrokenRecorder(),
+        key_loader=_key_loader,
+        stale_after_seconds=0,
+    )
+    summary = await reconciler.run_once()
+
+    assert summary.failed == 1
+    hold = store.holds()[0]
+    # Back to `active`: a later pass (or the client's own terminal poll) can retry,
+    # instead of the row sitting in `settling` forever with nobody able to charge.
+    assert hold.status == "active"
+    assert hold.charged_usd is None

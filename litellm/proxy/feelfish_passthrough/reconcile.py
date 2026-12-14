@@ -73,8 +73,12 @@ from .upstream import build_status_request, build_target_url
 #: tick at most, so the interval is also the reconciliation latency.
 DEFAULT_INTERVAL_SECONDS = 60
 #: A hold is only touched after its client has been silent this long (the client
-#: polls every 15 s; 90 s means a healthy run is never raced).
+#: polls every 15 s; 90 s means a healthy run is never raced). Deployments may
+#: override it per model with `hold.reconcile_after_seconds`.
 DEFAULT_STALE_AFTER_SECONDS = 90
+#: Floor used when asking the store for candidates; per-hold overrides are applied
+#: afterwards, so this only has to be below any sane declared value.
+MIN_STALE_SECONDS = 15
 #: Give up checking a hold after this many attempts (it stays reserved until TTL
 #: and is logged; a task that never reports is not worth an infinite poll).
 DEFAULT_MAX_CHECKS = 20
@@ -192,7 +196,11 @@ class HoldReconciler:
     # -- one pass ----------------------------------------------------------- #
 
     async def run_once(self) -> ReconcileSummary:
-        stale_before = time.time() - self._stale_after_seconds
+        # `pending` filters by the *smallest* meaningful silence; each hold's own
+        # `reconcile_after_seconds` is then applied once its deployment config is
+        # known (see `_reconcile_one`), so per-model tuning actually takes effect.
+        stale_before = time.time() - min(self._stale_after_seconds, MIN_STALE_SECONDS)
+        await self._best_effort(self._store.expire_overdue)
         holds = await self._store.pending(
             stale_before=stale_before,
             limit=self._batch_size,
@@ -236,6 +244,11 @@ class HoldReconciler:
                 bool(hold.task_id),
             )
             return
+        if not _is_silent_long_enough(hold, hold_config, now=time.time()):
+            # The client is still polling on its own schedule; touching the row
+            # would push it out of the next window for no reason.
+            summary.skipped += 1
+            return
 
         litellm_params: Dict[str, Any] = deployment.get("litellm_params") or {}
         api_base, api_key = resolve_upstream_connection(deployment, self._llm_router)
@@ -264,6 +277,12 @@ class HoldReconciler:
             )
             return
 
+        verbose_proxy_logger.debug(
+            "feelfish: reconciling hold=%s task=%s status_url=%s",
+            hold.id,
+            hold.task_id,
+            status_url,
+        )
         check = await self._check_status(
             hold=hold,
             hold_config=hold_config,
@@ -312,14 +331,20 @@ class HoldReconciler:
             summary.skipped += 1
             return
 
-        call_id = await self._charge(
-            hold=hold,
-            cost=cost,
-            billing=billing,
-            status_url=status_url,
-            status_subpath=status_subpath,
-            status_code=check.status_code,
-        )
+        try:
+            call_id = await self._charge(
+                hold=hold,
+                cost=cost,
+                billing=billing,
+                status_url=status_url,
+                status_subpath=status_subpath,
+                status_code=check.status_code,
+            )
+        except Exception:
+            # Nothing was (fully) written: hand the hold back so a later pass — or
+            # the client's own terminal poll — can still charge it.
+            await self._best_effort(lambda: self._store.release_claim(hold_id=hold.id))
+            raise
         summary.charged += 1
         summary.charged_usd += cost
         await self._complete(
@@ -503,6 +528,14 @@ class HoldReconciler:
             await action()
         except Exception as exc:  # pragma: no cover - bookkeeping only
             verbose_proxy_logger.debug("feelfish: hold bookkeeping failed: %s", exc)
+
+
+def _is_silent_long_enough(
+    hold: HoldRecord, hold_config: HoldConfig, *, now: float
+) -> bool:
+    """Whether the polling client has been quiet for this model's threshold."""
+    last_seen = hold.last_activity_at or hold.created_at
+    return last_seen <= now - hold_config.reconcile_after_seconds
 
 
 def _hold_config_of(passthrough: PassthroughConfig) -> Optional[HoldConfig]:
