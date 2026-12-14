@@ -138,6 +138,9 @@ class HoldRecord:
     last_activity_at: Optional[float] = None
     check_count: int = 0
     charged_usd: Optional[float] = None
+    #: Silence this hold requires before reconciliation (copied from the deployment
+    #: at reserve time, so per-model tuning needs no config lookup per pass).
+    reconcile_after_seconds: int = 90
 
 
 @dataclass(frozen=True)
@@ -197,9 +200,7 @@ class HoldStore(Protocol):
 
     async def touch(self, *, hold_id: str) -> None: ...
 
-    async def pending(
-        self, *, stale_before: float, limit: int, max_checks: int
-    ) -> List[HoldRecord]: ...
+    async def pending(self, *, limit: int, max_checks: int) -> List[HoldRecord]: ...
 
 
 def _now() -> float:
@@ -323,6 +324,7 @@ class InMemoryHoldStore:
                 "last_activity_at": created_at,
                 "check_count": 0,
                 "charged_usd": None,
+                "reconcile_after_seconds": int(config.reconcile_after_seconds),
             }
             return HoldDecision(
                 allowed=True,
@@ -399,9 +401,11 @@ class InMemoryHoldStore:
                 hold["result_url"] = result_url
 
     async def abandon(self, *, hold_id: str) -> None:
+        # Only `active`: a `settling` row belongs to the caller that claimed it, and
+        # releasing it here would let a second observer free the row mid-charge.
         async with self._lock:
             hold = self._holds.get(hold_id)
-            if hold is None or hold["status"] not in (HOLD_ACTIVE, HOLD_SETTLING):
+            if hold is None or hold["status"] != HOLD_ACTIVE:
                 return
             now = _now()
             hold["status"] = HOLD_RELEASED
@@ -436,9 +440,7 @@ class InMemoryHoldStore:
                 hold["check_count"] = int(hold.get("check_count") or 0) + 1
                 hold["last_activity_at"] = _now()
 
-    async def pending(
-        self, *, stale_before: float, limit: int, max_checks: int
-    ) -> List[HoldRecord]:
+    async def pending(self, *, limit: int, max_checks: int) -> List[HoldRecord]:
         async with self._lock:
             now = _now()
             stale = [
@@ -447,7 +449,8 @@ class InMemoryHoldStore:
                 if hold["status"] == HOLD_ACTIVE
                 and hold.get("task_id")
                 and hold["expires_at"] > now
-                and (hold.get("last_activity_at") or hold["created_at"]) <= stale_before
+                and (hold.get("last_activity_at") or hold["created_at"])
+                <= now - int(hold.get("reconcile_after_seconds") or 90)
                 and int(hold.get("check_count") or 0) < max_checks
             ]
             stale.sort(key=lambda item: item.get("last_activity_at") or item["created_at"])
@@ -494,6 +497,7 @@ class DbHoldStore:
                     '"charged_at" TIMESTAMPTZ, '
                     '"spend_request_id" TEXT, '
                     '"result_url" TEXT, '
+                    '"reconcile_after_seconds" INTEGER NOT NULL DEFAULT 90, '
                     'UNIQUE ("token", "task_id")'
                     ")"
                 )
@@ -614,13 +618,15 @@ class DbHoldStore:
                 )
             await tx.execute_raw(
                 f'INSERT INTO "{HOLD_TABLE}" '
-                '("id", "token", "model", "amount_usd", "status", "expires_at") '
-                "VALUES ($1, $2, $3, $4, 'active', now() + make_interval(secs => $5))",
+                '("id", "token", "model", "amount_usd", "status", "expires_at", '
+                '"reconcile_after_seconds") '
+                "VALUES ($1, $2, $3, $4, 'active', now() + make_interval(secs => $5), $6)",
                 hold_id,
                 token,
                 model,
                 amount_usd,
                 float(config.ttl_seconds),
+                int(config.reconcile_after_seconds),
             )
         if uuid.uuid4().int % 100 == 0:
             await self._purge_expired()
@@ -714,7 +720,7 @@ class DbHoldStore:
         await self._prisma.db.execute_raw(
             f'UPDATE "{HOLD_TABLE}" SET "status" = \'released\', "released_at" = now(), '
             '"last_activity_at" = now() '
-            'WHERE "id" = $1 AND "status" IN (\'active\', \'settling\')',
+            'WHERE "id" = $1 AND "status" = \'active\'',
             hold_id,
         )
 
@@ -736,7 +742,9 @@ class DbHoldStore:
         """
         rows = await self._prisma.db.query_raw(
             f'UPDATE "{HOLD_TABLE}" SET "status" = \'expired\', "released_at" = now() '
-            'WHERE "status" IN (\'active\', \'settling\') AND "expires_at" <= now() '
+            # Only `active`: a `settling` row has a charge in flight, and flipping it
+            # to `expired` would make the following `complete` match nothing.
+            'WHERE "status" = \'active\' AND "expires_at" <= now() '
             'RETURNING "id"'
         )
         return len(rows or [])
@@ -749,19 +757,19 @@ class DbHoldStore:
         )
 
     async def pending(
-        self, *, stale_before: float, limit: int, max_checks: int
+        self, *, limit: int, max_checks: int
     ) -> List[HoldRecord]:
         await self._ensure_schema()
-        age_seconds = max(0.0, _now() - stale_before)
         rows = await self._prisma.db.query_raw(
             f'SELECT * FROM "{HOLD_TABLE}" '
             'WHERE "status" = \'active\' '
             'AND "task_id" IS NOT NULL '
             'AND "expires_at" > now() '
-            'AND "last_activity_at" <= now() - make_interval(secs => $1) '
-            'AND "check_count" < $2 '
-            'ORDER BY "last_activity_at" LIMIT $3',
-            float(age_seconds),
+            # Per-row threshold: the model's own `reconcile_after_seconds`, so a
+            # stricter model is never queued behind a more patient one.
+            'AND "last_activity_at" <= now() - make_interval(secs => "reconcile_after_seconds") '
+            'AND "check_count" < $1 '
+            'ORDER BY "last_activity_at" LIMIT $2',
             int(max_checks),
             int(limit),
         )
@@ -777,6 +785,10 @@ _ADDED_COLUMNS: Tuple[Tuple[str, str], ...] = (
     ("charged_at", '"charged_at" TIMESTAMPTZ'),
     ("spend_request_id", '"spend_request_id" TEXT'),
     ("result_url", '"result_url" TEXT'),
+    (
+        "reconcile_after_seconds",
+        '"reconcile_after_seconds" INTEGER NOT NULL DEFAULT 90',
+    ),
 )
 
 
@@ -795,6 +807,7 @@ def _record_from_mapping(row: Dict[str, Any]) -> HoldRecord:
         last_activity_at=_optional_epoch(row.get("last_activity_at")),
         check_count=int(row.get("check_count") or 0),
         charged_usd=_optional_float(row.get("charged_usd")),
+        reconcile_after_seconds=int(row.get("reconcile_after_seconds") or 90),
     )
 
 

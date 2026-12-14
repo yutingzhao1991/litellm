@@ -426,7 +426,7 @@ async def _buffered_response(
                 charge.task_id,
             )
         else:
-            await _record_spend(
+            recorded = await _record_spend(
                 deps.spend_recorder,
                 request=request,
                 model_name=model_name,
@@ -442,6 +442,16 @@ async def _buffered_response(
                 task_id=charge.task_id,
                 status_subpath=subpath if charge.task_id else "",
             )
+            if not recorded:
+                # The charge may not have landed. Do not tell the ledger "settled":
+                # leaving it in `settling` keeps it counted and out of reach of both
+                # a replay and the reconciler (no double charge, no fake settle).
+                verbose_proxy_logger.error(
+                    "feelfish: charge for task %s was not recorded; hold %s stays settling",
+                    charge.task_id,
+                    charge.hold_id,
+                )
+                charge = ChargePlan(cost=charge.cost, task_id=charge.task_id)
         # Attach the upstream task id *before* closing the hold: a submit response
         # that is billable (`cost_per_request` / request-body rules) closes the
         # hold in the same call, and losing the task id there would let the
@@ -767,7 +777,7 @@ async def _record_spend(
     cost: Optional[float] = None,
     task_id: Optional[str] = None,
     status_subpath: str = "",
-) -> None:
+) -> bool:
     """
     Write the cost for a buffered request.
 
@@ -798,6 +808,8 @@ async def _record_spend(
         verbose_proxy_logger.error(
             "feelfish: failed to record spend for %s: %s", model_name, exc
         )
+        return False
+    return True
 
 
 def _schedule_spend_recording(recorder: SpendRecorder, record: SpendRecord) -> None:
@@ -1418,6 +1430,7 @@ async def _sync_hold_ledger(
             hold_decision=hold_decision,
             payload=payload,
             upstream_status=upstream_status,
+            charged=charged,
         )
         return
 
@@ -1462,6 +1475,7 @@ async def _attach_submit_hold(
     hold_decision: HoldDecision,
     payload: Any,
     upstream_status: int,
+    charged: bool,
 ) -> None:
     if upstream_status >= 500:
         # The upstream may have accepted the task and failed afterwards: keep the
@@ -1473,8 +1487,12 @@ async def _attach_submit_hold(
         )
         return
     if upstream_status >= 300:
-        # 4xx/3xx: not accepted, no charge will follow.
-        await _release_hold(hold_store, hold_decision)
+        # 3xx/4xx: the upstream did not accept the task. Unless this very response
+        # was already billed (`bill_on_error` + `cost_per_request`), give the
+        # reservation back — releasing a charged hold would leave the ledger saying
+        # "released but charged".
+        if not charged:
+            await _release_hold(hold_store, hold_decision)
         return
     if not hold_decision.hold_id:
         return
@@ -1528,24 +1546,18 @@ async def _abandon_verified_task_hold(
     hold = await _find_hold(hold_store, token=token, task_id=task_id)
     if hold is None:
         return
-    candidates = [
-        candidate
-        for candidate in (
-            hold_config.render_status_subpath(task_id=task_id),
-            hold.status_subpath,
-        )
-        if candidate
-    ]
+    # Only the declared status path may release a hold. The recorded
+    # `status_subpath` is written by *any* poll that carries the task id, so a
+    # client could park a bogus path there and then 404 it.
+    expected = hold_config.render_status_subpath(task_id=task_id)
     normalized = _normalize_subpath(status_subpath)
-    if not candidates or all(
-        _normalize_subpath(candidate) != normalized for candidate in candidates
-    ):
+    if expected is None or _normalize_subpath(expected) != normalized:
         verbose_proxy_logger.warning(
             "feelfish: ignoring terminal marker for task %s from a non-status path "
             "(%s != %s); hold kept",
             task_id,
             status_subpath,
-            " or ".join(candidates) if candidates else None,
+            expected,
         )
         return
     try:

@@ -39,7 +39,6 @@ TTL.
 """
 
 import asyncio
-import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -72,13 +71,6 @@ from .upstream import build_status_request, build_target_url
 #: How often the worker wakes up. One upstream status call per stale hold per
 #: tick at most, so the interval is also the reconciliation latency.
 DEFAULT_INTERVAL_SECONDS = 60
-#: A hold is only touched after its client has been silent this long (the client
-#: polls every 15 s; 90 s means a healthy run is never raced). Deployments may
-#: override it per model with `hold.reconcile_after_seconds`.
-DEFAULT_STALE_AFTER_SECONDS = 90
-#: Floor used when asking the store for candidates; per-hold overrides are applied
-#: afterwards, so this only has to be below any sane declared value.
-MIN_STALE_SECONDS = 15
 #: Give up checking a hold after this many attempts (it stays reserved until TTL
 #: and is logged; a task that never reports is not worth an infinite poll).
 DEFAULT_MAX_CHECKS = 20
@@ -155,7 +147,6 @@ class HoldReconciler:
         recorder: SpendRecorder = record_feelfish_spend,
         key_loader: Optional[Callable[[str], Any]] = None,
         interval_seconds: float = DEFAULT_INTERVAL_SECONDS,
-        stale_after_seconds: float = DEFAULT_STALE_AFTER_SECONDS,
         max_checks: int = DEFAULT_MAX_CHECKS,
         batch_size: int = DEFAULT_BATCH_SIZE,
         sleep: Callable[[float], Any] = asyncio.sleep,
@@ -166,7 +157,6 @@ class HoldReconciler:
         self._recorder = recorder
         self._key_loader = key_loader
         self._interval_seconds = interval_seconds
-        self._stale_after_seconds = stale_after_seconds
         self._max_checks = max_checks
         self._batch_size = batch_size
         self._sleep = sleep
@@ -207,13 +197,11 @@ class HoldReconciler:
     # -- one pass ----------------------------------------------------------- #
 
     async def run_once(self) -> ReconcileSummary:
-        # `pending` filters by the *smallest* meaningful silence; each hold's own
-        # `reconcile_after_seconds` is then applied once its deployment config is
-        # known (see `_reconcile_one`), so per-model tuning actually takes effect.
-        stale_before = time.time() - min(self._stale_after_seconds, MIN_STALE_SECONDS)
+        # `pending` applies each hold's own silence threshold in SQL (the value the
+        # deployment declared when the task was submitted), so one model's patience
+        # cannot hide another model's abandoned task.
         await self._best_effort(self._store.expire_overdue)
         holds = await self._store.pending(
-            stale_before=stale_before,
             limit=self._batch_size,
             max_checks=self._max_checks,
         )
@@ -255,17 +243,13 @@ class HoldReconciler:
                 bool(hold.task_id),
             )
             return
-        if not _is_silent_long_enough(hold, hold_config, now=time.time()):
-            # The client is still polling on its own schedule; touching the row
-            # would push it out of the next window for no reason.
-            summary.skipped += 1
-            return
 
         litellm_params: Dict[str, Any] = deployment.get("litellm_params") or {}
         api_base, api_key = resolve_upstream_connection(deployment, self._llm_router)
-        status_subpath = hold_config.render_status_subpath(
-            task_id=hold.task_id
-        ) or hold.status_subpath
+        # Only the declared template is trusted. `hold.status_subpath` is written
+        # by whichever poll carried the task id, so relying on it would let a client
+        # park a bogus path and have reconciliation query that instead.
+        status_subpath = hold_config.render_status_subpath(task_id=hold.task_id)
         if not status_subpath or not api_key:
             summary.skipped += 1
             await self._best_effort(lambda: self._store.touch(hold_id=hold.id))
@@ -560,14 +544,6 @@ class HoldReconciler:
             verbose_proxy_logger.debug("feelfish: hold bookkeeping failed: %s", exc)
 
 
-def _is_silent_long_enough(
-    hold: HoldRecord, hold_config: HoldConfig, *, now: float
-) -> bool:
-    """Whether the polling client has been quiet for this model's threshold."""
-    last_seen = hold.last_activity_at or hold.created_at
-    return last_seen <= now - hold_config.reconcile_after_seconds
-
-
 def _hold_config_of(passthrough: PassthroughConfig) -> Optional[HoldConfig]:
     preauthorize = passthrough.preauthorize
     if preauthorize is None or preauthorize.hold is None:
@@ -634,7 +610,6 @@ __all__ = [
     "DEFAULT_BATCH_SIZE",
     "DEFAULT_INTERVAL_SECONDS",
     "DEFAULT_MAX_CHECKS",
-    "DEFAULT_STALE_AFTER_SECONDS",
     "HoldReconciler",
     "ReconcileSummary",
 ]

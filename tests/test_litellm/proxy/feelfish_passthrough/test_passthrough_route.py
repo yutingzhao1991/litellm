@@ -131,6 +131,23 @@ def _build_app(
     return TestClient(app, raise_server_exceptions=False), recorder, http_client
 
 
+def _build_app_custom_recorder(deployment, upstream_handler, hold_store, recorder):
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream_handler))
+    merged = (deployment or {}).get("merged_model_info") or {}
+    deps = FeelfishDeps(
+        llm_router=_FakeRouter(deployment, merged),
+        spend_recorder=recorder,
+        http_client=http_client,
+        hold_store=hold_store,
+    )
+    app = FastAPI()
+    app.add_exception_handler(ProxyException, openai_exception_handler)
+    app.include_router(feelfish_router)
+    app.dependency_overrides[user_api_key_auth] = lambda: _FakeKeyAuth()
+    app.dependency_overrides[get_feelfish_deps] = lambda: deps
+    return TestClient(app, raise_server_exceptions=False)
+
+
 def _wait_for(predicate, timeout: float = 2.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -1005,3 +1022,82 @@ def test_expiry_does_not_touch_a_hold_mid_settlement():
     store.age_hold(decision.hold_id, 10_000)
     assert asyncio.run(store.expire_overdue()) == 0
     assert store.holds()[0].status == "settling"
+
+
+def test_unrecorded_charge_does_not_mark_the_hold_settled():
+    """A failed spend write must not leave the ledger claiming a charge."""
+    from litellm.proxy.feelfish_passthrough.precharge import InMemoryHoldStore
+
+    store = InMemoryHoldStore()
+    store.seed_balance("sk-test", max_budget=1.0, spend=0.0)
+
+    class _BrokenRecorder:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def __call__(self, record: Any) -> None:
+            self.calls += 1
+            raise RuntimeError("spend table unavailable")
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "cgt-broken"})
+        return httpx.Response(
+            200, json={"status": "SUCCEEDED", "usage": {"text_words": 100}}
+        )
+
+    recorder = _BrokenRecorder()
+    client = _build_app_custom_recorder(
+        _success_hold_deployment(), upstream, store, recorder
+    )
+    try:
+        assert (
+            client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 200
+        )
+        assert client.get("/feelfish/doubao-tts/tasks/cgt-broken").status_code == 200
+
+        hold = store.holds()[0]
+        assert hold.status == "settling"
+        assert hold.charged_usd is None
+    finally:
+        client.close()
+
+
+def test_a_billable_rejected_submit_is_not_released_after_being_charged():
+    """`bill_on_error` + `cost_per_request`: charge and release cannot both happen."""
+    from litellm.proxy.feelfish_passthrough.precharge import InMemoryHoldStore
+
+    store = InMemoryHoldStore()
+    store.seed_balance("sk-test", max_budget=1.0, spend=0.0)
+    deployment = _deployment(
+        billing={"rules": [CHARACTER_RULE], "cost_per_request": 0.03, "bill_on_error": True},
+        passthrough={
+            "preauthorize": {
+                "max_cost": 2.4,
+                "rules": [{"path": "duration", "unit": "second", "unit_price": 0.1}],
+                "hold": {
+                    "ttl_seconds": 600,
+                    "settle_grace_seconds": 0,
+                    "submit_task_id_path": "id",
+                    "status_subpath_template": "/tasks/{task_id}",
+                },
+            }
+        },
+    )
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"message": "rejected"}})
+
+    client, recorder, _http = _build_app(deployment, upstream, hold_store=store)
+    try:
+        assert (
+            client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 400
+        )
+        charged = [record for record in recorder.records if record.cost > 0]
+        assert len(charged) == 1
+        hold = store.holds()[0]
+        # Charged and released together would be a ledger that lies.
+        assert hold.status == "settled"
+        assert hold.charged_usd == pytest.approx(0.03)
+    finally:
+        client.close()

@@ -370,10 +370,10 @@ async def test_pending_skips_holds_whose_client_is_still_polling():
         token="sk-test", model="video", amount_usd=0.6, config=HOLD
     )
     await store.attach_task(hold_id=first.hold_id, task_id="cgt-4")
-    assert await store.pending(stale_before=0.0, limit=10, max_checks=10) == []
-    stale = await store.pending(
-        stale_before=time.time() + 1, limit=10, max_checks=10
-    )
+    # The hold is fresh: not a reconciliation candidate yet.
+    assert await store.pending(limit=10, max_checks=10) == []
+    store.age_hold(first.hold_id, 300)
+    stale = await store.pending(limit=10, max_checks=10)
     assert [hold.task_id for hold in stale] == ["cgt-4"]
 
 

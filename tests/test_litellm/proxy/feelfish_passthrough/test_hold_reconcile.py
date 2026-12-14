@@ -114,7 +114,6 @@ def _reconciler(store, handler, recorder) -> HoldReconciler:
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
         recorder=recorder,
         key_loader=_key_loader,
-        stale_after_seconds=0,
     )
 
 
@@ -252,7 +251,6 @@ async def test_client_polling_activity_keeps_the_reconciler_away():
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
         recorder=recorder,
         key_loader=_key_loader,
-        stale_after_seconds=60,
     )
     summary = await reconciler.run_once()
 
@@ -333,61 +331,62 @@ def test_success_marker_needs_values_and_a_path():
 
 
 @pytest.mark.asyncio
-async def test_reconcile_delay_is_per_model_not_a_global_constant():
-    """The declared `reconcile_after_seconds` must actually gate the check."""
+async def test_reconcile_delay_comes_from_the_hold_not_a_global_constant():
+    """Each hold carries the silence threshold its model declared."""
 
     def _never(request: httpx.Request) -> httpx.Response:  # pragma: no cover
         raise AssertionError("a hold that is not stale enough must not be checked")
 
-    def _handler(hold: Dict[str, Any]):
-        def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(
-                200,
-                json={"output": {"task_status": "SUCCEEDED"}, "usage": {"duration": 5}},
-            )
-
-        return handler
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"output": {"task_status": "SUCCEEDED"}, "usage": {"duration": 5}},
+        )
 
     store = _store()
-    decision = await store.reserve(
+    patient = await store.reserve(
         token="sk-test",
         model="wan3.0-video",
         amount_usd=0.5,
         config=_hold_config_from(_hold(reconcile_after_seconds=300)),
     )
-    await store.attach_task(hold_id=decision.hold_id, task_id="t-1")
-    store.age_hold(decision.hold_id, 100)
+    await store.attach_task(hold_id=patient.hold_id, task_id="t-slow")
+    store.age_hold(patient.hold_id, 100)
 
-    patient = HoldReconciler(
+    reconciler = HoldReconciler(
         store=store,
         llm_router=_FakeRouter(_deployment(hold=_hold(reconcile_after_seconds=300))),
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(_never)),
         recorder=_RecordingSpendRecorder(),
         key_loader=_key_loader,
-        stale_after_seconds=0,
     )
-    # 300 s declared, only 100 s of silence: the candidate is picked up by the
-    # store query but skipped before any upstream call (the handler would raise).
-    summary = await patient.run_once()
-    assert summary.checked == 1
-    assert summary.skipped == 1
-    assert summary.charged == 0
+    # 300 s declared, only 100 s of silence: not a candidate yet.
+    summary = await reconciler.run_once()
+    assert summary.checked == 0
+
+    # A second task on an impatient model (5 s) is picked up right away.
+    impatient = await store.reserve(
+        token="sk-test",
+        model="wan3.0-video",
+        amount_usd=0.5,
+        config=_hold_config_from(_hold(reconcile_after_seconds=5)),
+    )
+    await store.attach_task(hold_id=impatient.hold_id, task_id="t-fast")
+    store.age_hold(impatient.hold_id, 10)
 
     recorder = _RecordingSpendRecorder()
-    impatient = HoldReconciler(
+    quick = HoldReconciler(
         store=store,
         llm_router=_FakeRouter(_deployment(hold=_hold(reconcile_after_seconds=5))),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_handler(None))),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
         recorder=recorder,
         key_loader=_key_loader,
-        stale_after_seconds=0,
     )
-    summary = await impatient.run_once()
+    summary = await quick.run_once()
 
     assert summary.checked == 1
-    assert summary.skipped == 0
     assert summary.charged == 1
-    assert recorder.records[0].cost == pytest.approx(0.5)
+    assert recorder.records[0].task_id == "t-fast"
 
 
 @pytest.mark.asyncio
@@ -453,3 +452,33 @@ async def test_recorder_failure_keeps_the_hold_settling():
     # out of the reconciler's reach instead of risking a second charge.
     assert hold.status == "settling"
     assert hold.charged_usd is None
+
+
+@pytest.mark.asyncio
+async def test_reconcile_uses_the_declared_template_not_a_recorded_path():
+    """A client-supplied poll path must never decide where reconciliation looks."""
+    store = _store()
+    decision = await store.reserve(
+        token="sk-test", model="wan3.0-video", amount_usd=0.5, config=_hold_config()
+    )
+    await store.attach_task(hold_id=decision.hold_id, task_id="t-7")
+    # Some earlier poll recorded a bogus path on the ledger row.
+    await store.note_poll(
+        token="sk-test", task_id="t-7", status_subpath="/probe/tasks/t-7"
+    )
+    store.age_hold(decision.hold_id, 300)
+
+    seen: List[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={"output": {"task_status": "SUCCEEDED"}, "usage": {"duration": 5}},
+        )
+
+    recorder = _RecordingSpendRecorder()
+    await _reconciler(store, handler, recorder).run_once()
+
+    assert seen == [f"{UPSTREAM_API_BASE}/api/v1/tasks/t-7"]
+    assert len(recorder.records) == 1
