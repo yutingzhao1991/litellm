@@ -862,3 +862,40 @@ def test_a_terminal_poll_after_release_is_still_charged():
         assert store.holds()[0].status == "settled"
     finally:
         client.close()
+
+
+def test_a_late_terminal_poll_after_the_ttl_is_still_charged():
+    """The TTL bounds the reservation, not whether a finished task is billable."""
+    from litellm.proxy.feelfish_passthrough.precharge import InMemoryHoldStore
+
+    store = InMemoryHoldStore()
+    store.seed_balance("sk-test", max_budget=1.0, spend=0.0)
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "cgt-slow"})
+        return httpx.Response(
+            200, json={"status": "SUCCEEDED", "usage": {"text_words": 100}}
+        )
+
+    client, recorder, _http = _build_app(
+        _success_hold_deployment(), upstream, hold_store=store
+    )
+    try:
+        assert (
+            client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 200
+        )
+        hold_id = store.holds()[0].id
+        store.age_hold(hold_id, 10_000)  # past the 600 s TTL
+        import asyncio
+
+        assert asyncio.run(store.expire_overdue()) >= 1
+        assert store.holds()[0].status == "expired"
+
+        assert client.get("/feelfish/doubao-tts/tasks/cgt-slow").status_code == 200
+
+        charged = [record for record in recorder.records if record.cost > 0]
+        assert len(charged) == 1
+        assert store.holds()[0].status == "settled"
+    finally:
+        client.close()

@@ -54,6 +54,7 @@ from .preauthorize import (
 from .reconcile import HoldReconciler
 from .precharge import (
     HOLD_ACTIVE,
+    HOLD_EXPIRED,
     HOLD_RELEASED,
     DbHoldStore,
     HoldConfig,
@@ -1344,10 +1345,12 @@ async def _plan_charge(
     if cost <= 0 or hold_id is None:
         return ChargePlan(cost=cost, task_id=task_id)
 
-    # `released` is accepted too: an early 4xx/404 releases the reservation, but a
+    # `released` and `expired` are accepted too: an early 4xx/404 releases the
+    # reservation, and the TTL only bounds how long it *reserves* balance — a
     # terminal response that later proves the task exists must still be billed.
     claimed = await hold_store.claim(
-        hold_id=hold_id, from_statuses=(HOLD_ACTIVE, HOLD_RELEASED)
+        hold_id=hold_id,
+        from_statuses=(HOLD_ACTIVE, HOLD_RELEASED, HOLD_EXPIRED),
     )
     if not claimed:
         return ChargePlan(cost=cost, task_id=task_id, skip_spend=True)
