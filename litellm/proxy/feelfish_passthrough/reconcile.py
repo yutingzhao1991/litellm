@@ -14,9 +14,8 @@ is charged (``precharge.py`` explains the ledger itself).
 This worker closes that hole without asking the client for anything:
 
 1. take holds whose polling client has been silent for a while (``pending``);
-2. ask the upstream about the task (same credential, same status subpath the
-   client would have used — or the deployment's ``status_subpath_template`` when
-   the client never got to its first poll);
+2. ask the upstream about the task using the deployment's declared
+   ``status_subpath_template`` (never a path the client reported);
 3. on success: price the response with the same ``response_field_pricing`` engine
    as the request path, charge it through the same ``SpendRecorder``, and settle
    the hold. When the terminal response carries no usage, charge the

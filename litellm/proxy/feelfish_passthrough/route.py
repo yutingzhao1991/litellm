@@ -417,6 +417,10 @@ async def _buffered_response(
             billing=billing,
             payload=response_payload,
         )
+        # Whether this response owned the charge, regardless of how recording went:
+        # a failed spend write may still have landed, and releasing the hold then
+        # would contradict the ledger (and could let a replay charge again).
+        charged_this_response = charge.hold_id is not None
         if charge.skip_spend:
             # A duplicated terminal poll, a retried status request, or the
             # reconciler already wrote this task's cost. Charging again would
@@ -466,7 +470,7 @@ async def _buffered_response(
             payload=response_payload,
             upstream_status=upstream_response.status_code,
             status_subpath=subpath,
-            charged=charge.hold_id is not None,
+            charged=charged_this_response,
         )
         await _complete_charge(
             charge, hold_config=hold_config, hold_store=hold_store
@@ -1539,9 +1543,9 @@ async def _abandon_verified_task_hold(
 
     A 404 from some other path (a mistyped poll URL, a probe) says nothing about
     the task, and releasing on it would hand out a free generation: the terminal
-    poll could no longer claim the (already released) hold. So the request must
-    match the status subpath the deployment declares, or the one recorded by an
-    earlier poll.
+    poll could no longer claim the (already released) hold. Only the status
+    subpath the deployment **declares** counts — a path recorded by an earlier
+    poll is client-controlled and therefore never trusted here.
     """
     hold = await _find_hold(hold_store, token=token, task_id=task_id)
     if hold is None:

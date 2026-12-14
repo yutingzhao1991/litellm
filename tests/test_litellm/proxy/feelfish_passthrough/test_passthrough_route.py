@@ -1002,9 +1002,13 @@ def test_a_billable_failed_task_is_not_both_charged_and_released():
 
 
 def test_expiry_does_not_touch_a_hold_mid_settlement():
+    """A settling row belongs to its claimant; only a stale one becomes uncertain."""
     import asyncio
 
-    from litellm.proxy.feelfish_passthrough.precharge import InMemoryHoldStore
+    from litellm.proxy.feelfish_passthrough.precharge import (
+        HoldConfig,
+        InMemoryHoldStore,
+    )
 
     store = InMemoryHoldStore()
     store.seed_balance("sk-test", max_budget=1.0, spend=0.0)
@@ -1013,15 +1017,18 @@ def test_expiry_does_not_touch_a_hold_mid_settlement():
             token="sk-test",
             model="video",
             amount_usd=0.5,
-            config=__import__(
-                "litellm.proxy.feelfish_passthrough.precharge", fromlist=["HoldConfig"]
-            ).HoldConfig(ttl_seconds=600),
+            config=HoldConfig(ttl_seconds=600),
         )
     )
     asyncio.run(store.claim(hold_id=decision.hold_id))
-    store.age_hold(decision.hold_id, 10_000)
+    # Still within its TTL: an in-flight charge must not be expired under it.
     assert asyncio.run(store.expire_overdue()) == 0
     assert store.holds()[0].status == "settling"
+
+    # Past its TTL the outcome was never confirmed: `uncertain`, never retried.
+    store.age_hold(decision.hold_id, 10_000)
+    assert asyncio.run(store.expire_overdue()) == 1
+    assert store.holds()[0].status == "uncertain"
 
 
 def test_unrecorded_charge_does_not_mark_the_hold_settled():
@@ -1099,5 +1106,43 @@ def test_a_billable_rejected_submit_is_not_released_after_being_charged():
         # Charged and released together would be a ledger that lies.
         assert hold.status == "settled"
         assert hold.charged_usd == pytest.approx(0.03)
+    finally:
+        client.close()
+
+
+def test_a_recorded_poll_path_cannot_be_used_to_release_the_hold():
+    """Parking a bogus path (200) and then 404-ing it must not cancel the hold."""
+    from litellm.proxy.feelfish_passthrough.precharge import InMemoryHoldStore
+
+    store = InMemoryHoldStore()
+    store.seed_balance("sk-test", max_budget=1.0, spend=0.0)
+    calls = {"n": 0}
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "cgt-parked"})
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(200, json={"status": "RUNNING"})
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    client, _recorder, _http = _build_app(
+        _success_hold_deployment(), upstream, hold_store=store
+    )
+    try:
+        assert (
+            client.post("/feelfish/doubao-tts", json={"duration": 6}).status_code == 200
+        )
+        # Records `/probe/tasks/cgt-parked` as the last polled subpath.
+        assert (
+            client.get("/feelfish/doubao-tts/probe/tasks/cgt-parked").status_code == 200
+        )
+        assert (
+            client.get("/feelfish/doubao-tts/probe/tasks/cgt-parked").status_code == 404
+        )
+        hold = store.holds()[0]
+        assert hold.status == "active"
+        # The bogus path is recorded for diagnostics only; it is never trusted.
+        assert hold.status_subpath == "probe/tasks/cgt-parked"
     finally:
         client.close()

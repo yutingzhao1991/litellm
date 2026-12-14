@@ -19,9 +19,9 @@ providers bill on the terminal status poll, which is issued by the *client* — 
 that client disappears (app closed, crash, network loss, cancellation) nobody
 would ever report the cost. Two things therefore live on the hold row:
 
-- ``status_subpath`` + ``last_activity_at``: where to ask about the task, and when we
-  last heard from the polling client (see ``reconcile.py``, which settles holds
-  whose client went away);
+- ``status_subpath`` + ``last_activity_at``: which path the client polled (for
+  diagnostics only — reconciliation always uses the deployment's declared
+  template) and when we last heard from it (see ``reconcile.py``);
 - ``claim``: exactly one caller may turn a hold into a charge. The client's
   terminal poll and the reconciler race on this, and a duplicated terminal poll
   can no longer charge twice.
@@ -68,6 +68,10 @@ HOLD_SETTLING = "settling"
 HOLD_SETTLED = "settled"
 HOLD_RELEASED = "released"
 HOLD_EXPIRED = "expired"
+#: A charge was attempted but its outcome is unknown (spend write raised, or the
+#: worker died between claim and completion). It is never retried — retrying could
+#: bill twice — and it stops counting when the TTL passes, like any other row.
+HOLD_UNCERTAIN = "uncertain"
 
 #: Statuses that still occupy the key's balance (subject to the time bounds).
 COUNTED_STATUSES: Tuple[str, ...] = (HOLD_ACTIVE, HOLD_SETTLING, HOLD_SETTLED)
@@ -106,8 +110,8 @@ class HoldConfig:
     require_hold: bool = True
     # Upstream status subpath, rendered with ``{task_id}`` (e.g.
     # ``/api/v1/tasks/{task_id}``) and joined with the deployment ``api_base``.
-    # Optional: when absent the first poll's subpath is remembered instead, which
-    # cannot cover "the client died before its first poll".
+    # Required when a hold is declared (see ``config.PreauthorizeHoldConfig``):
+    # it is the only address reconciliation can trust.
     status_subpath_template: Optional[str] = None
     # A hold is reconciled once the client has been silent for this long. Keep it
     # above the in-client poll interval so a healthy run is never interfered with.
@@ -422,16 +426,23 @@ class InMemoryHoldStore:
             hold["last_activity_at"] = _now()
 
     async def expire_overdue(self) -> int:
-        """Mark holds past their TTL as expired (audit only; they stop counting by time)."""
+        """Close rows whose TTL passed (audit only; they stop counting by time)."""
         now = _now()
-        expired = 0
+        closed = 0
         async with self._lock:
             for hold in self._holds.values():
-                if hold["status"] == HOLD_ACTIVE and hold["expires_at"] <= now:
+                if hold["expires_at"] > now:
+                    continue
+                if hold["status"] == HOLD_ACTIVE:
                     hold["status"] = HOLD_EXPIRED
                     hold["released_at"] = now
-                    expired += 1
-        return expired
+                    closed += 1
+                elif hold["status"] == HOLD_SETTLING:
+                    # Claimed, never completed: the charge outcome is unknown.
+                    hold["status"] = HOLD_UNCERTAIN
+                    hold["released_at"] = now
+                    closed += 1
+        return closed
 
     async def touch(self, *, hold_id: str) -> None:
         async with self._lock:
@@ -741,10 +752,12 @@ class DbHoldStore:
         and any status-based monitoring is wrong.
         """
         rows = await self._prisma.db.query_raw(
-            f'UPDATE "{HOLD_TABLE}" SET "status" = \'expired\', "released_at" = now() '
-            # Only `active`: a `settling` row has a charge in flight, and flipping it
-            # to `expired` would make the following `complete` match nothing.
-            'WHERE "status" = \'active\' AND "expires_at" <= now() '
+            f'UPDATE "{HOLD_TABLE}" SET '
+            '"status" = CASE WHEN "status" = \'settling\' THEN \'uncertain\' ELSE \'expired\' END, '
+            '"released_at" = now() '
+            # `settling` past its TTL means the charge outcome was never confirmed
+            # (worker crash / spend write raised): `uncertain`, never retried.
+            'WHERE "status" IN (\'active\', \'settling\') AND "expires_at" <= now() '
             'RETURNING "id"'
         )
         return len(rows or [])
@@ -887,6 +900,7 @@ __all__ = [
     "HOLD_SETTLED",
     "HOLD_SETTLING",
     "HOLD_TABLE",
+    "HOLD_UNCERTAIN",
     "HoldConfig",
     "HoldDecision",
     "HoldRecord",
